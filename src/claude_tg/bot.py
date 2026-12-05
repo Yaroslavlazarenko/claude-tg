@@ -511,19 +511,6 @@ class ClaudeTelegramBot:
         await query.answer()
         if query.from_user.id != self.config.chat_id:
             return
-        if query.data.startswith("claude_cancel:"):
-            # Кнопка из черновика (stream._stop_row): отменяет только свой ход.
-            draft_id = int(query.data.split(":", 1)[1])
-            stream = self._stream
-            if not self.runner.is_processing or not getattr(stream, "owns_draft", lambda _d: False)(draft_id):
-                logger.info("Draft stop for a stale draft %s — ignored", draft_id)
-                return
-            logger.info("Draft stop pressed on %s — cancelling turn", draft_id)
-            await self.runner.cancel()
-            if self._stream:
-                await self._stream.finalize(cancelled=True)
-                self._stream = None
-            return
         if query.data == "claude_cancel":
             if not self.runner.is_processing:
                 await query.edit_message_text("Nothing running.")
