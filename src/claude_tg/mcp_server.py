@@ -199,13 +199,54 @@ async def send_telegram_widget(html_path: str, caption: str = "", height: int = 
 async def get_conversation_context(limit: int = 30, max_chars: int = 100000) -> str:
     """Get recent Telegram conversation history — messages the user sees in chat.
 
-    Includes: user messages, Feanor responses, trigger prompts (heartbeat/worker),
-    and DIRECT alerts. Use this to understand the full dialog context.
+    Includes: user messages, assistant responses, trigger prompts (heartbeat/worker),
+    and DIRECT alerts. Full history is persisted in data/conversation_log.jsonl and
+    data/chat_history.md; use search_conversation_history to search older messages.
     """
     work_dir = os.environ.get("CLAUDE_WORK_DIR", os.getcwd())
     log = ConversationLog(work_dir)
     context = log.format_context(limit=limit, max_chars=max_chars)
     return context or "(no conversation history yet)"
+
+
+@mcp.tool()
+async def search_conversation_history(
+    query: str,
+    role: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 20,
+    max_chars: int = 30000,
+    use_regex: bool = False,
+    context_turns: int = 1,
+) -> str:
+    """Search the full persistent Telegram chat history saved in data/conversation_log.jsonl.
+
+    Unlike get_conversation_context (which only returns the latest N messages),
+    this tool searches across all past messages and uploaded filenames.
+
+    Args:
+        query: Substring (case-insensitive) or regex pattern (when use_regex=True).
+        role: Optional filter: 'user', 'assistant', 'trigger', 'direct', or 'review'.
+        since: Optional start date inclusive (YYYY-MM-DD).
+        until: Optional end date inclusive (YYYY-MM-DD).
+        limit: Max matching messages to return (most recent matches, default 20).
+        max_chars: Max output size in characters (default 30000).
+        use_regex: Treat query as a case-insensitive regular expression.
+        context_turns: Number of surrounding messages to include around each match (default 1).
+    """
+    work_dir = os.environ.get("CLAUDE_WORK_DIR", os.getcwd())
+    log = ConversationLog(work_dir)
+    return log.search(
+        query=query,
+        role=role,
+        since=since,
+        until=until,
+        limit=limit,
+        max_chars=max_chars,
+        use_regex=use_regex,
+        context_turns=context_turns,
+    )
 
 
 @mcp.tool()

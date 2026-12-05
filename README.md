@@ -108,7 +108,7 @@ Prompts queue if Claude is busy. Localhost only — no auth needed, no exposure.
 Use this for cron jobs, monitoring scripts, heartbeats, CI/CD notifications.
 
 ### Conversation log
-All messages (user, assistant, triggers, direct) are persisted to `data/conversation_log.jsonl`. The built-in MCP tool `get_conversation_context` lets Claude read recent chat history for context continuity across sessions.
+All messages (user, assistant, triggers, direct, review) are persisted to `data/conversation_log.jsonl` and mirrored to a human-readable transcript `data/chat_history.md`. Built-in MCP tools let Claude read recent chat history (`get_conversation_context`) and search the full past log by keyword/regex/date (`search_conversation_history`).
 
 ### Commands
 | Command | Description |
