@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import Config
 from .bot import ClaudeTelegramBot
+from .conversation_log import ConversationLog
 
 
 def main():
@@ -55,6 +56,8 @@ def main():
         sys.exit(1)
 
     _ensure_mcp(config.work_dir)
+    _ensure_skill(config.work_dir)
+    ConversationLog(config.work_dir)._ensure_markdown_backfilled()
 
     bot = ClaudeTelegramBot(config)
     bot.run()
@@ -76,6 +79,26 @@ def _ensure_mcp(work_dir: str):
         logger.info("Registered claude-tg MCP server in .mcp.json")
     except Exception as e:
         logger.warning(f"MCP registration failed: {e}")
+
+
+def _ensure_skill(work_dir: str, home_dir: Path | None = None):
+    """Install/sync bundled chat-history skill into ~/.claude/skills/."""
+    logger = logging.getLogger(__name__)
+    src = Path(__file__).resolve().parent / "skills" / "chat-history" / "SKILL.md"
+    if not src.is_file():
+        return
+    base = home_dir or Path.home()
+    dst_dir = base / ".claude" / "skills" / "chat-history"
+    dst = dst_dir / "SKILL.md"
+    try:
+        rendered = src.read_text(encoding="utf-8").replace("__WORK_DIR__", str(Path(work_dir).resolve()))
+        if dst.is_file() and dst.read_text(encoding="utf-8") == rendered:
+            return
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst.write_text(rendered, encoding="utf-8")
+        logger.info("Installed/updated Claude skill at %s", dst)
+    except Exception as e:
+        logger.warning(f"Skill installation failed: {e}")
 
 
 if __name__ == "__main__":
