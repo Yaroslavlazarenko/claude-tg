@@ -309,14 +309,18 @@ def _move_artifact(artifact: Artifact, dest_dir: str):
 class ReviewHandler:
     """Handles /review command and inline button callbacks."""
 
-    def __init__(self, work_dir: str, chat_id: int, conversation_log=None):
+    def __init__(self, work_dir: str, chat_id: int, conversation_log=None, allowed_chat_ids: set[int] | None = None):
         self.work_dir = work_dir
         self.chat_id = chat_id
+        self.allowed_chat_ids: set[int] = set(allowed_chat_ids) if allowed_chat_ids else {chat_id}
         self._conversation_log = conversation_log
         self._config_path = os.path.join(work_dir, "review_sources.json")
         self._state_path = os.path.join(work_dir, "data", "review_state.json")
         self._session: ReviewSession | None = None
         self._sources: list[ReviewSource] | None = None
+
+    def _is_authorized(self, cid: int | None) -> bool:
+        return bool(cid) and (cid == self.chat_id or cid in self.allowed_chat_ids)
 
     def _get_sources(self) -> list[ReviewSource]:
         # Reload config each time to pick up changes
@@ -339,7 +343,7 @@ class ReviewHandler:
         return None
 
     async def cmd_review(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if update.effective_chat.id != self.chat_id:
+        if not update.effective_chat or not self._is_authorized(update.effective_chat.id):
             return
 
         args = context.args or []
@@ -395,7 +399,7 @@ class ReviewHandler:
 
     async def cmd_review_item(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /review_<slug> — direct review of a specific item."""
-        if update.effective_chat.id != self.chat_id:
+        if not update.effective_chat or not self._is_authorized(update.effective_chat.id):
             return
 
         text = update.message.text or ""
@@ -430,7 +434,7 @@ class ReviewHandler:
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
-        if query.from_user.id != self.chat_id:
+        if not self._is_authorized(query.from_user.id):
             await query.answer()
             return
 

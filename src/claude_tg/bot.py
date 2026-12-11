@@ -135,149 +135,249 @@ def _format_forward_origin(message) -> str | None:
     return None
 
 
+class _ChatSession:
+    """Per-chat Claude Code session, stream, and debounce/injection state."""
+
+    def __init__(self, chat_id: int, config: Config):
+        self.chat_id = chat_id
+        self.runner = ClaudeRunner(
+            work_dir=config.work_dir,
+            model=config.model,
+            max_budget=config.max_budget,
+            env_overrides={"TELEGRAM_CHAT_ID": str(chat_id)} if chat_id else None,
+        )
+        self.stream: TelegramStream | None = None
+        self.last_activity: float = time.time()
+        self.session_cost: float = 0.0
+
+        # Debounce state
+        self.buffer: list[str] = []
+        self.buffer_photos: list[str] = []
+        self.buffer_docs: list[str] = []
+        self.buffer_triggers: list[str] = []
+        self.turn_triggers: list[str] = []
+        self.turn_replies: list[str] = []
+        self.debounce_task: asyncio.Task | None = None
+        self.debounce_timeout: float = 0.5
+        self.pending_context: ContextTypes.DEFAULT_TYPE | None = None
+
+        # Mid-turn injection state
+        self.inject_task: asyncio.Task | None = None
+        self.pending_injections: int = 0
+
+        # Состояние хода для внешних вотчдогов (см. _write_turn_state)
+        self.turn_started: float = 0.0
+        self.turn_last_event: float = 0.0
+        self.turn_state_written: float = 0.0
+
+        # Asking queue (for ask_user_with_buttons "Other" text input)
+        self.waiting_text_for_askq: str | None = None
+
+
 class ClaudeTelegramBot:
     """Main bot class — ties all components together."""
 
     def __init__(self, config: Config):
         self.config = config
-        self.runner = ClaudeRunner(
-            work_dir=config.work_dir,
-            model=config.model,
-            max_budget=config.max_budget,
-        )
         self.media = MediaHandler(
             upload_dir=os.path.join(config.work_dir, "claude-tg-uploads")
         )
         self.conversation_log = ConversationLog(config.work_dir)
         self._app: Application | None = None
-        self._stream: TelegramStream | None = None
         self._orphan_watcher: asyncio.Task | None = None
         self._claude_updater_task: asyncio.Task | None = None
-        self._last_activity: float = time.time()
-        self._session_cost: float = 0.0
 
-        # Debounce state
-        self._buffer: list[str] = []
-        self._buffer_photos: list[str] = []
-        self._buffer_docs: list[str] = []
-        # Trigger ids travel with the buffer into a turn; when that processing
-        # finishes the bot writes a receipt (see _write_receipt). Callers that
-        # need to know whether their trigger was handled read the receipt,
-        # not the reply text (2026-11-01: the coach watchdog guessed delivery
-        # by an emoji at the start of the reply and raised a false alarm).
-        self._buffer_triggers: list[str] = []
-        self._turn_triggers: list[str] = []
-        self._turn_replies: list[str] = []
-        self._debounce_task: asyncio.Task | None = None
-        self._debounce_timeout = 0.5
-        self._pending_context: ContextTypes.DEFAULT_TYPE | None = None
-
-        # Mid-turn injection state
-        self._inject_task: asyncio.Task | None = None
-        self._pending_injections: int = 0
-
-        # Состояние хода для внешних вотчдогов (см. _write_turn_state)
-        self._turn_started: float = 0.0
-        self._turn_last_event: float = 0.0
-        self._turn_state_written: float = 0.0
+        self._chats: dict[int, _ChatSession] = {}
+        for cid in config.get_allowed_chat_ids():
+            self._chats[cid] = _ChatSession(cid, config)
 
         # Custom commands from commands/ directory
         self._custom_commands: dict[str, str] = self._discover_custom_commands()
 
         # Review system
-        self.review = ReviewHandler(config.work_dir, config.chat_id, self.conversation_log)
+        allowed = set(config.allowed_chat_ids)
+        if config.chat_id:
+            allowed.add(config.chat_id)
+        self.review = ReviewHandler(
+            config.work_dir,
+            config.chat_id,
+            self.conversation_log,
+            allowed_chat_ids=allowed,
+        )
 
         # Asking queue (for ask_user_with_buttons MCP tool)
         self._asking_queue_dir = Path(config.work_dir) / "data" / "asking_queue"
         self._asking_queue_dir.mkdir(parents=True, exist_ok=True)
-        self._waiting_text_for_askq: str | None = None  # qid waiting for text input
+
+    def _get_chat(self, chat_id: int | None = None) -> _ChatSession:
+        cid = chat_id if chat_id else self.config.chat_id
+        if cid not in self._chats:
+            self._chats[cid] = _ChatSession(cid, self.config)
+        return self._chats[cid]
+
+    @property
+    def _primary_chat(self) -> _ChatSession:
+        return self._get_chat(self.config.chat_id)
+
+    # Backwards-compatible aliases to primary chat (used by unit tests & helpers)
+    @property
+    def runner(self) -> ClaudeRunner:
+        return self._primary_chat.runner
+
+    @property
+    def _stream(self) -> TelegramStream | None:
+        return self._primary_chat.stream
+
+    @_stream.setter
+    def _stream(self, value: TelegramStream | None):
+        self._primary_chat.stream = value
+
+    @property
+    def _last_activity(self) -> float:
+        return self._primary_chat.last_activity
+
+    @_last_activity.setter
+    def _last_activity(self, value: float):
+        self._primary_chat.last_activity = value
+
+    @property
+    def _session_cost(self) -> float:
+        return self._primary_chat.session_cost
+
+    @_session_cost.setter
+    def _session_cost(self, value: float):
+        self._primary_chat.session_cost = value
+
+    @property
+    def _buffer(self) -> list[str]:
+        return self._primary_chat.buffer
+
+    @property
+    def _buffer_photos(self) -> list[str]:
+        return self._primary_chat.buffer_photos
+
+    @property
+    def _buffer_docs(self) -> list[str]:
+        return self._primary_chat.buffer_docs
+
+    @property
+    def _buffer_triggers(self) -> list[str]:
+        return self._primary_chat.buffer_triggers
+
+    @property
+    def _turn_triggers(self) -> list[str]:
+        return self._primary_chat.turn_triggers
+
+    @property
+    def _turn_replies(self) -> list[str]:
+        return self._primary_chat.turn_replies
+
+    @_turn_replies.setter
+    def _turn_replies(self, value: list[str]):
+        self._primary_chat.turn_replies = value
+
+    @property
+    def _waiting_text_for_askq(self) -> str | None:
+        return self._primary_chat.waiting_text_for_askq
+
+    @_waiting_text_for_askq.setter
+    def _waiting_text_for_askq(self, value: str | None):
+        self._primary_chat.waiting_text_for_askq = value
 
     def _is_authorized(self, update: Update) -> bool:
-        return update.effective_chat and update.effective_chat.id == self.config.chat_id
+        return bool(
+            update.effective_chat
+            and self.config.is_chat_allowed(update.effective_chat.id)
+        )
 
-    async def _check_session_timeout(self, keep: list[str] | None = None):
+    def _chat_for_update(self, update: Update) -> _ChatSession | None:
+        if not self._is_authorized(update):
+            return None
+        return self._get_chat(update.effective_chat.id)
+
+    def _all_buffered_media(self, keep: list[str] | None = None) -> list[str]:
+        items: list[str] = list(keep or [])
+        for chat in self._chats.values():
+            items.extend(chat.buffer_photos)
+            items.extend(chat.buffer_docs)
+        return items
+
+    async def _check_session_timeout(self, chat: _ChatSession | None = None, keep: list[str] | None = None):
         """Auto-reset session if inactive too long.
 
         `keep` — files of the turn being started. _process_buffer clears the
         buffer before calling this, so without `keep` the photo that triggered
         the turn was deleted right before Claude read it (15.11.2026).
         """
+        chat = chat or self._primary_chat
         if (
-            self.runner.session_id
-            and time.time() - self._last_activity > self.config.session_timeout
+            chat.runner.session_id
+            and time.time() - chat.last_activity > self.config.session_timeout
         ):
-            logger.info("Session timed out, resetting")
-            await self.runner.stop()
-            self.runner.clear_session()
+            logger.info("Session timed out for chat %s, resetting", chat.chat_id)
+            await chat.runner.stop()
+            chat.runner.clear_session()
             # Keep files that just arrived for the upcoming turn — wiping them
             # before the new session reads them is the file-loss bug.
-            self.media.cleanup(
-                keep=self._buffer_photos + self._buffer_docs + list(keep or [])
-            )
-            self._session_cost = 0.0
-            self._pending_injections = 0
+            self.media.cleanup(keep=self._all_buffered_media(keep=keep))
+            chat.session_cost = 0.0
+            chat.pending_injections = 0
 
-    def _touch_activity(self):
-        self._last_activity = time.time()
+    def _touch_activity(self, chat: _ChatSession | None = None):
+        chat = chat or self._primary_chat
+        chat.last_activity = time.time()
 
     # --- Живое состояние хода для внешних вотчдогов ---
-    # Раньше внешние вотчдоги гадали о состоянии по косвенным признакам —
-    # тишине в journalctl всего юнита и по CPU процесса. Оба признака врут
-    # в разные стороны: молчащая простаивающая сессия (Даня отошёл и не
-    # отвечает) выглядела «зависшей» и убивалась, а реально зависший ход
-    # спасался от смерти строчкой в логе от соседнего хода. Здесь бот пишет
-    # то, что знает точно: идёт ли сейчас ход и когда от него было последнее
-    # событие. Вотчдогу больше не надо угадывать.
-    def _write_turn_state(self, force: bool = False):
+    def _write_turn_state(self, force: bool = False, chat: _ChatSession | None = None):
         now = time.time()
-        if not force and now - self._turn_state_written < 5:
+        chat = chat or self._primary_chat
+        if not force and now - chat.turn_state_written < 5:
             return
-        self._turn_state_written = now
+        chat.turn_state_written = now
         try:
-            pid = self.runner.process.pid if self.runner.process_alive else None
+            chats = list(self._chats.values()) or [chat]
+            processing_chats = [c for c in chats if c.runner.is_processing]
+            active = processing_chats[0] if processing_chats else chat
+            pid = active.runner.process.pid if active.runner.process_alive else None
             TURN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = TURN_STATE_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps({
                 "pid": pid,
-                "is_processing": bool(self.runner.is_processing),
-                "turn_started": self._turn_started,
-                "last_event": self._turn_last_event,
+                "is_processing": bool(processing_chats),
+                "turn_started": max((c.turn_started for c in chats), default=0.0),
+                "last_event": max((c.turn_last_event for c in chats), default=0.0),
                 "written": now,
             }), encoding="utf-8")
             tmp.replace(TURN_STATE_PATH)
         except Exception as e:
             logger.debug("turn state write failed: %s", e)
 
-    def _write_receipt(self, ok: bool):
-        """Record which triggers this processing consumed and how it ended.
-
-        ok=False: the turn died or was cancelled before a result. replied:
-        the turn showed text in Telegram. Written once per processing, after
-        mid-turn injections are drained, so an injected trigger is covered.
-        """
-        if not self._turn_triggers:
+    def _write_receipt(self, ok: bool, chat: _ChatSession | None = None):
+        """Record which triggers this processing consumed and how it ended."""
+        chat = chat or self._primary_chat
+        if not chat.turn_triggers:
             return
-        reply = "\n\n".join(r for r in self._turn_replies if r.strip())
-        self.conversation_log.log_receipt(list(self._turn_triggers), ok=ok, reply=reply)
-        self._turn_triggers.clear()
+        reply = "\n\n".join(r for r in chat.turn_replies if r.strip())
+        self.conversation_log.log_receipt(
+            list(chat.turn_triggers), ok=ok, reply=reply, chat_id=chat.chat_id
+        )
+        chat.turn_triggers.clear()
 
-    def _mark_turn_event(self):
+    def _mark_turn_event(self, chat: _ChatSession | None = None):
         """Ход подал признак жизни (текст, вызов инструмента, результат)."""
-        self._turn_last_event = time.time()
-        self._write_turn_state()
+        chat = chat or self._primary_chat
+        chat.turn_last_event = time.time()
+        self._write_turn_state(chat=chat)
 
-    def _get_unseen_bus_messages(self) -> str:
-        """Read the message bus for anything Claude hasn't seen.
-
-        conversation_log is the single source of truth (bus) for all messages
-        in the TG chat. Claude's session only sees user/assistant turns that go
-        through it. Everything else (DIRECT, review, triggers) bypasses Claude
-        but IS on the bus. This method reads the bus and returns unseen messages
-        so Claude has the same view as the user.
-        """
+    def _get_unseen_bus_messages(self, chat_id: int | None = None) -> str:
+        """Read the message bus for anything Claude hasn't seen."""
+        target_chat_id = chat_id if chat_id is not None else self.config.chat_id
         entries = self.conversation_log.get_recent(limit=50)
         unseen = []
         for entry in reversed(entries):
+            entry_cid = entry.get("chat_id")
+            if entry_cid is not None and entry_cid != target_chat_id:
+                continue
             role = entry.get("role", "")
             if role == "assistant":
                 break  # last Claude response = sync point
@@ -296,45 +396,50 @@ class ClaudeTelegramBot:
     # --- Commands ---
 
     async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
-        await self.runner.stop()
-        self.runner.clear_session()
-        self.media.cleanup(keep=self._buffer_photos + self._buffer_docs)
-        self._session_cost = 0.0
-        self._pending_injections = 0
+        await chat.runner.stop()
+        chat.runner.clear_session()
+        self.media.cleanup(keep=self._all_buffered_media())
+        chat.session_cost = 0.0
+        chat.pending_injections = 0
         await update.message.reply_text("🆕 Session cleared.")
 
     async def cmd_compact(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
-        if self.runner.is_processing:
+        if chat.runner.is_processing:
             await update.message.reply_text("⚠️ Claude is busy. Use /cancel first.")
             return
-        self._buffer.append("/compact")
-        await self._process_buffer(context)
+        chat.buffer.append("/compact")
+        await self._process_buffer(context, chat)
 
     async def cmd_cost(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         await update.message.reply_text(
-            f"💰 Session cost: ${self._session_cost:.4f}"
+            f"💰 Session cost: ${chat.session_cost:.4f}"
         )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
-        if not self.runner.is_processing:
+        if not chat.runner.is_processing:
             await update.message.reply_text("Nothing running.")
             return
-        await self.runner.cancel()
-        if self._stream:
-            await self._stream.finalize(cancelled=True)
-            self._stream = None
+        await chat.runner.cancel()
+        if chat.stream:
+            await chat.stream.finalize(cancelled=True)
+            chat.stream = None
         await update.message.reply_text("🛑 Cancelled.")
 
     async def cmd_sa(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         question = " ".join(context.args).strip()
         if not question:
@@ -346,47 +451,38 @@ class ClaudeTelegramBot:
             "дожидаясь текущей работы, пусть работает параллельно. Когда субагент вернёт — "
             "пришли результат отдельным сообщением.\n\nВопрос: " + question
         )
-        self._buffer.append(prompt)
-        await self._schedule_debounce(context)
+        chat.buffer.append(prompt)
+        await self._schedule_debounce(context, chat)
         await update.message.reply_text(f"🤖 Субагент запущен параллельно: {question[:60]}")
 
     async def cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         if not context.args:
-            current = self.runner.model or "default"
+            current = chat.runner.model or "default"
             await update.message.reply_text(f"Current model: {current}\nUsage: /model <name>")
             return
-        self.runner.model = context.args[0]
+        chat.runner.model = context.args[0]
         # Stop process so next run() starts with the new model
-        if self.runner.is_processing:
-            await self.runner.cancel()
-            if self._stream:
-                await self._stream.finalize(cancelled=True)
-                self._stream = None
-        elif self.runner.process_alive:
-            await self.runner.stop()
-        await update.message.reply_text(f"Model set to: {self.runner.model}")
+        if chat.runner.is_processing:
+            await chat.runner.cancel()
+            if chat.stream:
+                await chat.stream.finalize(cancelled=True)
+                chat.stream = None
+        elif chat.runner.process_alive:
+            await chat.runner.stop()
+        await update.message.reply_text(f"Model set to: {chat.runner.model}")
 
     async def cmd_effort(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Set reasoning effort for the headless claude session.
-
-        The interactive `/effort` slider can't render in a `claude -p` session,
-        so we handle it locally: set the level and relaunch the subprocess.
-        Regular levels go through the `--effort` CLI flag (same pattern as
-        /model). "ultracode" is special: it's not an --effort value (the flag
-        rejects it) but a session settings key, so we relaunch with
-        `--settings '{"ultracode": true}'` (= xhigh + dynamic workflows).
-        No flag = settings.json effortLevel is used.
-        """
-        if not self._is_authorized(update):
+        """Set reasoning effort for the headless claude session."""
+        chat = self._chat_for_update(update)
+        if not chat:
             return
-        # Values accepted by the headless `--effort` flag. "ultracode" is handled
-        # separately below — it's a settings key, not an effort level.
         levels = {"low", "medium", "high", "xhigh", "max"}
         if not context.args:
-            current = "ultracode" if self.runner.ultracode else (
-                self.runner.effort or "default (settings.json)")
+            current = "ultracode" if chat.runner.ultracode else (
+                chat.runner.effort or "default (settings.json)")
             await update.message.reply_text(
                 f"Current effort: {current}\n"
                 f"Usage: /effort <low|medium|high|xhigh|max|ultracode>"
@@ -394,12 +490,12 @@ class ClaudeTelegramBot:
             return
         level = context.args[0].lower()
         if level == "ultracode":
-            self.runner.ultracode = True
-            self.runner.effort = None
+            chat.runner.ultracode = True
+            chat.runner.effort = None
             reply = "Effort set to: ultracode (xhigh + dynamic workflows; applies on next message)"
         elif level in levels:
-            self.runner.ultracode = False
-            self.runner.effort = level
+            chat.runner.ultracode = False
+            chat.runner.effort = level
             reply = f"Effort set to: {level} (applies on next message)"
         else:
             await update.message.reply_text(
@@ -408,27 +504,30 @@ class ClaudeTelegramBot:
             )
             return
         # Stop process so next run() starts with the new effort
-        if self.runner.is_processing:
-            await self.runner.cancel()
-            if self._stream:
-                await self._stream.finalize(cancelled=True)
-                self._stream = None
-        elif self.runner.process_alive:
-            await self.runner.stop()
+        if chat.runner.is_processing:
+            await chat.runner.cancel()
+            if chat.stream:
+                await chat.stream.finalize(cancelled=True)
+                chat.stream = None
+        elif chat.runner.process_alive:
+            await chat.runner.stop()
         await update.message.reply_text(reply)
 
     async def cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
-        if self.runner.is_processing:
-            await self.runner.cancel()
-            if self._stream:
-                await self._stream.finalize(cancelled=True)
-                self._stream = None
-        elif self.runner.process_alive:
-            await self.runner.stop()
+        for c in list(self._chats.values()):
+            if c.runner.is_processing:
+                await c.runner.cancel()
+                if c.stream:
+                    await c.stream.finalize(cancelled=True)
+                    c.stream = None
+            elif c.runner.process_alive:
+                await c.runner.stop()
         await update.message.reply_text("🔄 Restarting bot...")
         os.environ["_CLAUDE_TG_RESTARTED"] = "1"
+        os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = str(chat.chat_id)
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
     # --- Custom commands (from {work_dir}/commands/ directory) ---
@@ -509,16 +608,18 @@ class ClaudeTelegramBot:
     async def handle_cancel_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
         await query.answer()
-        if query.from_user.id != self.config.chat_id:
+        chat_id = query.message.chat_id if query.message else query.from_user.id
+        if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             return
+        chat = self._get_chat(chat_id)
         if query.data == "claude_cancel":
-            if not self.runner.is_processing:
+            if not chat.runner.is_processing:
                 await query.edit_message_text("Nothing running.")
                 return
-            await self.runner.cancel()
-            if self._stream:
-                await self._stream.finalize(cancelled=True)
-                self._stream = None
+            await chat.runner.cancel()
+            if chat.stream:
+                await chat.stream.finalize(cancelled=True)
+                chat.stream = None
 
     async def handle_stop_generation(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Native stop button on a streamed draft (Bot API 10.4).
@@ -530,28 +631,32 @@ class ClaudeTelegramBot:
         data = (update.api_kwargs or {}).get("stopped_message_generation")
         if not data:
             return
-        if (data.get("chat") or {}).get("id") != self.config.chat_id:
+        chat_id = (data.get("chat") or {}).get("id")
+        if not self.config.is_chat_allowed(chat_id):
             return
-        stream = self._stream
-        if not self.runner.is_processing or stream is None:
+        chat = self._get_chat(chat_id)
+        stream = chat.stream
+        if not chat.runner.is_processing or stream is None:
             return
         if not getattr(stream, "owns_draft", lambda _d: False)(data.get("draft_id")):
             logger.info("Stop for a stale draft %s — ignored", data.get("draft_id"))
             return
         logger.info("Stop pressed on draft %s — cancelling turn", data.get("draft_id"))
-        await self.runner.cancel()
-        if self._stream:
-            await self._stream.finalize(cancelled=True)
-            self._stream = None
+        await chat.runner.cancel()
+        if chat.stream:
+            await chat.stream.finalize(cancelled=True)
+            chat.stream = None
 
     # --- Ask with buttons callback ---
 
     async def _handle_asking_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline button clicks from ask_user_with_buttons."""
         query = update.callback_query
-        if query.from_user.id != self.config.chat_id:
+        chat_id = query.message.chat_id if query.message else query.from_user.id
+        if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             await query.answer()
             return
+        chat = self._get_chat(chat_id)
 
         # Parse: askq:{qid}:{action}
         parts = query.data.split(":", 2)
@@ -581,14 +686,14 @@ class ClaudeTelegramBot:
 
         # "Other" — wait for text input
         if action == "other":
-            self._waiting_text_for_askq = qid
+            chat.waiting_text_for_askq = qid
             await query.answer()
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
             await context.bot.send_message(
-                chat_id=self.config.chat_id,
+                chat_id=chat.chat_id,
                 text="✏️ Напиши свой вариант:",
             )
             return
@@ -662,13 +767,14 @@ class ClaudeTelegramBot:
     # --- Message handling ---
 
     async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
 
         # Check if we're waiting for text input for ask_user_with_buttons "Other"
-        if self._waiting_text_for_askq:
-            qid = self._waiting_text_for_askq
-            self._waiting_text_for_askq = None
+        if chat.waiting_text_for_askq:
+            qid = chat.waiting_text_for_askq
+            chat.waiting_text_for_askq = None
             queue_file = self._asking_queue_dir / f"{qid}.json"
             if queue_file.exists():
                 try:
@@ -683,14 +789,15 @@ class ClaudeTelegramBot:
 
         text = update.message.text
         fwd = _format_forward_origin(update.message)
-        logger.info(f"text msg: len={len(text)}, fwd={bool(fwd)}")
+        logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}")
         if fwd:
             text = f"{fwd}:\n{text}"
-        self._buffer.append(text)
-        await self._schedule_debounce(context)
+        chat.buffer.append(text)
+        await self._schedule_debounce(context, chat)
 
     async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         photo = update.message.photo[-1]  # highest resolution
         try:
@@ -700,21 +807,22 @@ class ClaudeTelegramBot:
             await update.message.reply_text("⚠️ Не смог принять фото, пришли ещё раз.")
             return
         if (meta := self.media.get_meta(path)):
-            self.conversation_log.log_upload(meta)  # file_id сразу, не теряем
-        self._buffer_photos.append(path)
+            self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
+        chat.buffer_photos.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
-        logger.info(f"photo msg: caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"photo msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}")
         if fwd and caption:
-            self._buffer.append(f"{fwd}:\n{caption}")
+            chat.buffer.append(f"{fwd}:\n{caption}")
         elif fwd:
-            self._buffer.append(f"{fwd} (фото без подписи)")
+            chat.buffer.append(f"{fwd} (фото без подписи)")
         elif caption:
-            self._buffer.append(caption)
-        await self._schedule_debounce(context)
+            chat.buffer.append(caption)
+        await self._schedule_debounce(context, chat)
 
     async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         try:
             path = await self.media.save_document(update.message.document, context.bot)
@@ -724,24 +832,24 @@ class ClaudeTelegramBot:
             await update.message.reply_text(f"⚠️ Не смог принять «{name}», пришли ещё раз.")
             return
         if (meta := self.media.get_meta(path)):
-            self.conversation_log.log_upload(meta)  # file_id сразу, не теряем
-        self._buffer_docs.append(path)
+            self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
+        chat.buffer_docs.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
-        logger.info(f"doc msg: caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"doc msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}")
         if fwd and caption:
-            self._buffer.append(f"{fwd}:\n{caption}")
+            chat.buffer.append(f"{fwd}:\n{caption}")
         elif fwd:
-            self._buffer.append(f"{fwd} (файл без подписи)")
+            chat.buffer.append(f"{fwd} (файл без подписи)")
         elif caption:
-            self._buffer.append(caption)
-        await self._schedule_debounce(context)
+            chat.buffer.append(caption)
+        await self._schedule_debounce(context, chat)
 
     async def handle_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Audio files (music tracks) — download to disk and treat as a file
-        attachment so the path reaches Claude (e.g. music-library skill). Without
-        this, audio fell through to handle_other and was never downloaded."""
-        if not self._is_authorized(update):
+        attachment so the path reaches Claude (e.g. music-library skill)."""
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         audio = update.message.audio
         try:
@@ -751,24 +859,25 @@ class ClaudeTelegramBot:
             await update.message.reply_text("⚠️ Не смог принять аудио, пришли ещё раз.")
             return
         if (meta := self.media.get_meta(path)):
-            self.conversation_log.log_upload(meta)
-        self._buffer_docs.append(path)
+            self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
+        chat.buffer_docs.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
         hint_parts = [p for p in (getattr(audio, "performer", None), getattr(audio, "title", None)) if p]
         hint = " — ".join(hint_parts)
-        logger.info(f"audio msg: hint='{hint}', caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"audio msg (chat={chat.chat_id}): hint='{hint}', caption_len={len(caption or '')}, fwd={bool(fwd)}")
         note = "[аудиотрек]" + (f" {hint}" if hint else "")
         if fwd:
             note = f"{fwd} {note}"
         if caption:
-            self._buffer.append(f"{note}:\n{caption}")
+            chat.buffer.append(f"{note}:\n{caption}")
         else:
-            self._buffer.append(note)
-        await self._schedule_debounce(context)
+            chat.buffer.append(note)
+        await self._schedule_debounce(context, chat)
 
     async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not self._is_authorized(update):
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         if not self.config.groq_api_key:
             await update.message.reply_text("🎤 Voice requires GROQ_API_KEY env var.")
@@ -777,21 +886,21 @@ class ClaudeTelegramBot:
             ogg_path = await self.media.save_voice(update.message.voice, context.bot)
             text = await self.media.transcribe_voice(ogg_path, self.config.groq_api_key)
             fwd = _format_forward_origin(update.message)
-            logger.info(f"voice msg: text_len={len(text or '')}, fwd={bool(fwd)}")
+            logger.info(f"voice msg (chat={chat.chat_id}): text_len={len(text or '')}, fwd={bool(fwd)}")
             if text:
                 if fwd:
                     text = f"{fwd}:\n{text}"
-                self._buffer.append(text)
-                await self._schedule_debounce(context)
+                chat.buffer.append(text)
+                await self._schedule_debounce(context, chat)
         except Exception as e:
             logger.exception("Voice transcription failed")
             await update.message.reply_text(f"🎤 Transcription error: {str(e)[:200]}")
 
     async def handle_other(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Catch-all for message types no specific handler covers (video, animation,
-        sticker, poll, etc.). Without this, a forwarded video post is silently
-        dropped — only the user's separate comment reaches Claude."""
-        if not self._is_authorized(update):
+        sticker, poll, etc.)."""
+        chat = self._chat_for_update(update)
+        if not chat:
             return
         msg = update.message
         if msg is None:
@@ -825,82 +934,85 @@ class ClaudeTelegramBot:
         elif msg.story:
             kind = "story"
         caption = msg.caption
-        logger.info(f"other msg: kind={kind}, caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"other msg (chat={chat.chat_id}): kind={kind}, caption_len={len(caption or '')}, fwd={bool(fwd)}")
         parts = []
         if fwd:
             parts.append(fwd)
         parts.append(f"[{kind}]")
         if caption:
             parts.append(caption)
-        self._buffer.append(" ".join(parts) if not caption else f"{' '.join(parts[:-1])}:\n{caption}")
-        await self._schedule_debounce(context)
+        chat.buffer.append(" ".join(parts) if not caption else f"{' '.join(parts[:-1])}:\n{caption}")
+        await self._schedule_debounce(context, chat)
 
-    async def _schedule_debounce(self, context: ContextTypes.DEFAULT_TYPE):
-        if self.runner.is_processing:
-            self._pending_context = context
+    async def _schedule_debounce(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):
+        chat = chat or self._primary_chat
+        if chat.runner.is_processing:
+            chat.pending_context = context
 
             # If process alive, inject mid-turn via stdin instead of just buffering
-            if self.runner.process_alive:
-                if self._inject_task:
-                    self._inject_task.cancel()
+            if chat.runner.process_alive:
+                if chat.inject_task:
+                    chat.inject_task.cancel()
                     try:
-                        await self._inject_task
+                        await chat.inject_task
                     except asyncio.CancelledError:
                         pass
 
                 async def _fire_inject():
-                    await asyncio.sleep(self._debounce_timeout)
-                    await self._inject_mid_turn()
+                    await asyncio.sleep(chat.debounce_timeout)
+                    await self._inject_mid_turn(chat)
 
-                self._inject_task = asyncio.create_task(_fire_inject())
+                chat.inject_task = asyncio.create_task(_fire_inject())
             return
 
-        if self._debounce_task:
-            self._debounce_task.cancel()
+        if chat.debounce_task:
+            chat.debounce_task.cancel()
             try:
-                await self._debounce_task
+                await chat.debounce_task
             except asyncio.CancelledError:
                 pass
 
         async def _fire():
-            await asyncio.sleep(self._debounce_timeout)
-            await self._process_buffer(context)
+            await asyncio.sleep(chat.debounce_timeout)
+            await self._process_buffer(context, chat)
 
-        self._debounce_task = asyncio.create_task(_fire())
+        chat.debounce_task = asyncio.create_task(_fire())
 
-    async def _inject_mid_turn(self):
+    async def _inject_mid_turn(self, chat: _ChatSession | None = None):
         """Send buffered messages to running process via stdin."""
-        text = "\n".join(self._buffer)
-        photos = list(self._buffer_photos)
-        docs = list(self._buffer_docs)
-        self._buffer.clear()
-        self._buffer_photos.clear()
-        self._buffer_docs.clear()
-        triggers = list(self._buffer_triggers)
-        self._buffer_triggers.clear()
+        chat = chat or self._primary_chat
+        text = "\n".join(chat.buffer)
+        photos = list(chat.buffer_photos)
+        docs = list(chat.buffer_docs)
+        chat.buffer.clear()
+        chat.buffer_photos.clear()
+        chat.buffer_docs.clear()
+        triggers = list(chat.buffer_triggers)
+        chat.buffer_triggers.clear()
 
         if not text and not photos and not docs:
             return
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-        self.conversation_log.log_user(text, files=files_meta or None)
+        self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
         try:
-            await self.runner.inject(prompt)
-            self._pending_injections += 1
-            self._turn_triggers.extend(triggers)
+            await chat.runner.inject(prompt)
+            chat.pending_injections += 1
+            chat.turn_triggers.extend(triggers)
         except RuntimeError:
             # Process died — re-buffer for normal flow
-            self._buffer_triggers.extend(triggers)
+            chat.buffer_triggers.extend(triggers)
             if text:
-                self._buffer.append(text)
-            self._buffer_photos.extend(photos)
-            self._buffer_docs.extend(docs)
-            logger.warning("Mid-turn inject failed, re-buffered")
+                chat.buffer.append(text)
+            chat.buffer_photos.extend(photos)
+            chat.buffer_docs.extend(docs)
+            logger.warning("Mid-turn inject failed (chat=%s), re-buffered", chat.chat_id)
 
-    async def _stream_turn(self, events, stream) -> bool:
+    async def _stream_turn(self, events, stream, chat: _ChatSession | None = None) -> bool:
         """Stream events from a single turn to Telegram. Returns True if RESULT received."""
+        chat = chat or self._get_chat(getattr(stream, "chat_id", None) or self.config.chat_id)
         response_text = []
         last_tool_name = ""
         last_text_time = time.monotonic()
@@ -935,7 +1047,7 @@ class ClaudeTelegramBot:
         watchdog = asyncio.create_task(_silence_watchdog())
         try:
             async for event in events:
-                self._mark_turn_event()
+                self._mark_turn_event(chat=chat)
                 if event.type == EventType.TEXT_DELTA:
                     await stream.push_text(event.text)
                     response_text.append(event.text)
@@ -974,18 +1086,18 @@ class ClaudeTelegramBot:
                         await stream.push_tool_result(html)
                     last_tool_name = ""
                 elif event.type == EventType.RESULT:
-                    self._session_cost += event.cost_usd
+                    chat.session_cost += event.cost_usd
                     duration = event.duration_ms // 1000
                     ctx_str = f" · ctx {event.context_pct:.0f}%" if event.context_pct is not None else ""
                     model_str = f" · {event.model}" if event.model else ""
                     footer = f"⏱ {duration}s · {event.num_turns} turns{ctx_str}{model_str}"
                     await stream.finalize(footer=footer)
-                    self.conversation_log.log_assistant("".join(response_text))
-                    self._turn_replies.append("".join(response_text))
+                    self.conversation_log.log_assistant("".join(response_text), chat_id=chat.chat_id)
+                    chat.turn_replies.append("".join(response_text))
                     return True
             # EOF without RESULT — process died
-            self.conversation_log.log_assistant("".join(response_text))
-            self._turn_replies.append("".join(response_text))
+            self.conversation_log.log_assistant("".join(response_text), chat_id=chat.chat_id)
+            chat.turn_replies.append("".join(response_text))
             return False
         finally:
             await subagents.finish_all()
@@ -995,27 +1107,28 @@ class ClaudeTelegramBot:
             except (asyncio.CancelledError, Exception):
                 pass
 
-    def _new_stream(self, context) -> TelegramStream:
+    def _new_stream(self, context, chat_id: int | None = None) -> TelegramStream:
         keyboard = InlineKeyboardMarkup(
             [[InlineKeyboardButton("🛑 Cancel", callback_data="claude_cancel")]]
         )
         return TelegramStream(
             bot=context.bot,
-            chat_id=self.config.chat_id,
+            chat_id=chat_id if chat_id is not None else self.config.chat_id,
             update_interval=self.config.update_interval,
             reply_markup=keyboard,
         )
 
-    async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE):
+    async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):
         """Process accumulated buffer."""
-        text = "\n".join(self._buffer)
-        photos = list(self._buffer_photos)
-        docs = list(self._buffer_docs)
-        self._buffer.clear()
-        self._buffer_photos.clear()
-        self._buffer_docs.clear()
-        self._turn_triggers.extend(self._buffer_triggers)
-        self._buffer_triggers.clear()
+        chat = chat or self._primary_chat
+        text = "\n".join(chat.buffer)
+        photos = list(chat.buffer_photos)
+        docs = list(chat.buffer_docs)
+        chat.buffer.clear()
+        chat.buffer_photos.clear()
+        chat.buffer_docs.clear()
+        chat.turn_triggers.extend(chat.buffer_triggers)
+        chat.buffer_triggers.clear()
 
         if not text and not photos and not docs:
             return
@@ -1023,151 +1136,144 @@ class ClaudeTelegramBot:
         # Mark processing IMMEDIATELY — before any await — so triggers/messages
         # arriving during _check_session_timeout() or stream.start() are injected
         # instead of spawning a concurrent _process_buffer()
-        self.runner.is_processing = True
+        chat.runner.is_processing = True
 
-        await self._check_session_timeout(keep=photos + docs)
+        await self._check_session_timeout(chat=chat, keep=photos + docs)
         # Re-assert: _check_session_timeout may call stop() which clears the flag
-        self.runner.is_processing = True
-        self._touch_activity()
-        self._turn_started = time.time()
-        self._turn_last_event = self._turn_started
-        self._write_turn_state(force=True)
+        chat.runner.is_processing = True
+        self._touch_activity(chat=chat)
+        chat.turn_started = time.time()
+        chat.turn_last_event = chat.turn_started
+        self._write_turn_state(force=True, chat=chat)
 
         # Sync from message bus: inject messages Claude hasn't seen
-        bus_context = self._get_unseen_bus_messages()
+        bus_context = self._get_unseen_bus_messages(chat_id=chat.chat_id)
         if bus_context:
             text = bus_context + "\n\n" + text
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-        self.conversation_log.log_user(text, files=files_meta or None)
+        self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
-        stream = self._new_stream(context)
-        self._stream = stream
+        stream = self._new_stream(context, chat_id=chat.chat_id)
+        chat.stream = stream
         await stream.start()
-        self._turn_replies = []
+        chat.turn_replies = []
         got_result = False
 
         try:
-            got_result = await self._stream_turn(self.runner.run(prompt), stream)
+            got_result = await self._stream_turn(chat.runner.run(prompt), stream, chat=chat)
             if not got_result:
                 await stream.finalize()
 
             # Stream any additional turns from mid-turn injections
-            while got_result and (self._pending_injections > 0 or self.runner.has_pending_events()):
+            while got_result and (chat.pending_injections > 0 or chat.runner.has_pending_events()):
                 # Wait for events to arrive from injected turn
-                if not self.runner.has_pending_events():
+                if not chat.runner.has_pending_events():
                     logger.info("Waiting for injected turn events...")
                     for _ in range(100):  # up to 10 seconds
                         await asyncio.sleep(0.1)
-                        if self.runner.has_pending_events():
+                        if chat.runner.has_pending_events():
                             break
                     else:
                         logger.warning("Timeout waiting for injected turn events")
-                        self._pending_injections = 0
+                        chat.pending_injections = 0
                         break
                 logger.info("Streaming pending turn from mid-turn injection")
-                self._pending_injections = max(0, self._pending_injections - 1)
-                stream = self._new_stream(context)
-                self._stream = stream
+                chat.pending_injections = max(0, chat.pending_injections - 1)
+                stream = self._new_stream(context, chat_id=chat.chat_id)
+                chat.stream = stream
                 await stream.start()
                 got_result = await self._stream_turn(
-                    self.runner.read_pending_turn(), stream
+                    chat.runner.read_pending_turn(), stream, chat=chat
                 )
                 if not got_result:
                     await stream.finalize()
 
         except Exception as e:
-            logger.exception("Error running Claude")
+            logger.exception("Error running Claude (chat=%s)", chat.chat_id)
             try:
                 await stream.finalize(footer=f"❌ Error: {str(e)[:200]}")
             except Exception:
                 await context.bot.send_message(
-                    self.config.chat_id, f"❌ Error: {str(e)[:4000]}"
+                    chat.chat_id, f"❌ Error: {str(e)[:4000]}"
                 )
         finally:
-            self._write_receipt(ok=got_result)
-            self.runner.is_processing = False
-            self._write_turn_state(force=True)
-            self._stream = None
+            self._write_receipt(ok=got_result, chat=chat)
+            chat.runner.is_processing = False
+            self._write_turn_state(force=True, chat=chat)
+            chat.stream = None
             # Process messages that arrived but weren't injected
-            if self._buffer or self._buffer_photos or self._buffer_docs:
-                ctx = self._pending_context or context
-                self._pending_context = None
-                await self._schedule_debounce(ctx)
+            if chat.buffer or chat.buffer_photos or chat.buffer_docs:
+                ctx = chat.pending_context or context
+                chat.pending_context = None
+                await self._schedule_debounce(ctx, chat)
 
     # --- Orphan turns (ходы, начатые самим Claude) ---
 
     async def _watch_orphan_turns(self):
-        """Доставляет в TG ходы, которые Claude начал сам, без сообщения юзера.
-
-        Харнесс будит модель нотификациями о фоновых задачах (workflow/agent
-        завершился, ScheduleWakeup) — такой ход пишет события в stdout, они
-        оседают в очереди раннера, но bot.py их никто не читает: следующий
-        run() молча выбрасывает их через _drain_pending(). Инцидент 08.07.2026:
-        финальный отчёт о собранном плане так и не дошёл до Дани.
-
-        Забираем такие ходы, как только раннер свободен, и стримим через
-        _LazyStream: ход с текстом → обычное сообщение в чат; тихий ход
-        (одни tool-call'ы) → ничего, правила тишины pulse сохраняются.
-        """
+        """Доставляет в TG ходы, которые Claude начал сам, без сообщения юзера."""
         while True:
             try:
                 await asyncio.sleep(2)
-                if self.runner.is_processing or not self.runner.process_alive:
-                    continue
-                if not self.runner.has_pending_events():
-                    continue
-                # asyncio однопоточный: между проверкой и установкой флага
-                # нет await, гонки с _process_buffer быть не может.
-                self.runner.is_processing = True
-                self._turn_started = time.time()
-                self._turn_last_event = self._turn_started
-                self._write_turn_state(force=True)
-                logger.info("Orphan turn: streaming pending events to Telegram")
-                ctx = type("_Ctx", (), {"bot": self._app.bot})()
-                stream = _LazyStream(
-                    lambda: self._new_stream(ctx),
-                    bot=self._app.bot,
-                    chat_id=self.config.chat_id,
-                )
-                self._stream = stream
-                try:
-                    got_result = await self._stream_turn(
-                        self.runner.read_pending_turn(), stream
+                for chat in list(self._chats.values()):
+                    if chat.runner.is_processing or not chat.runner.process_alive:
+                        continue
+                    if not chat.runner.has_pending_events():
+                        continue
+                    chat.runner.is_processing = True
+                    chat.turn_started = time.time()
+                    chat.turn_last_event = chat.turn_started
+                    self._write_turn_state(force=True, chat=chat)
+                    logger.info("Orphan turn (chat=%s): streaming pending events to Telegram", chat.chat_id)
+                    ctx = type("_Ctx", (), {"bot": self._app.bot})()
+                    stream = _LazyStream(
+                        lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id),
+                        bot=self._app.bot,
+                        chat_id=chat.chat_id,
                     )
-                    if not got_result:
-                        await stream.finalize()
-                finally:
-                    self.runner.is_processing = False
-                    self._write_turn_state(force=True)
-                    self._stream = None
+                    chat.stream = stream
+                    try:
+                        got_result = await self._stream_turn(
+                            chat.runner.read_pending_turn(), stream, chat=chat
+                        )
+                        if not got_result:
+                            await stream.finalize()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Orphan turn watcher error (chat=%s)", chat.chat_id)
+                    finally:
+                        chat.runner.is_processing = False
+                        self._write_turn_state(force=True, chat=chat)
+                        chat.stream = None
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Orphan turn watcher error")
-                self.runner.is_processing = False
-                self._write_turn_state(force=True)
-                self._stream = None
+                logger.exception("Orphan turn watcher loop error")
 
     # --- Claude Code auto-updater ---
 
     def _can_update_claude_now(self, idle_grace: float = 300.0) -> bool:
-        if (
-            self.runner.is_processing
-            or self._buffer
-            or self._buffer_photos
-            or self._buffer_docs
-            or self._buffer_triggers
-            or self.runner.has_pending_events()
-        ):
-            return False
-        if self.runner.process_alive and (time.time() - self._last_activity) < idle_grace:
-            return False
+        now = time.time()
+        for chat in self._chats.values():
+            if (
+                chat.runner.is_processing
+                or chat.buffer
+                or chat.buffer_photos
+                or chat.buffer_docs
+                or chat.buffer_triggers
+                or chat.runner.has_pending_events()
+            ):
+                return False
+            if chat.runner.process_alive and (now - chat.last_activity) < idle_grace:
+                return False
         return True
 
     async def _run_claude_update_cycle(self, idle_grace: float = 300.0) -> str:
         """Check for a newer Claude Code CLI and install it when idle."""
+        from contextlib import AsyncExitStack
+
         check = await check_for_update()
         if check is None:
             return "up_to_date"
@@ -1180,15 +1286,20 @@ class ClaudeTelegramBot:
             )
             return "retry"
 
-        async with self.runner.start_lock:
+        chats = sorted(self._chats.values(), key=lambda c: c.chat_id)
+        async with AsyncExitStack() as stack:
+            for c in chats:
+                await stack.enter_async_context(c.runner.start_lock)
             if not self._can_update_claude_now(idle_grace=idle_grace):
                 return "retry"
-            if self.runner.process_alive:
-                logger.info(
-                    "Stopping idle Claude process before CLI update (session_id=%s)",
-                    self.runner.session_id,
-                )
-                await self.runner.stop()
+            for c in chats:
+                if c.runner.process_alive:
+                    logger.info(
+                        "Stopping idle Claude process before CLI update (chat=%s, session_id=%s)",
+                        c.chat_id,
+                        c.runner.session_id,
+                    )
+                    await c.runner.stop()
             result = await apply_update(check)
 
         if result.error:
@@ -1205,7 +1316,7 @@ class ClaudeTelegramBot:
                         text=msg,
                         disable_notification=True,
                     )
-                    self.conversation_log.log_direct(msg)
+                    self.conversation_log.log_direct(msg, chat_id=self.config.chat_id)
                 except Exception as e:
                     logger.warning("Failed to send update notification: %s", e)
             return "updated"
@@ -1331,7 +1442,8 @@ class ClaudeTelegramBot:
             from telegram import BotCommand
             await app.bot.set_my_commands([BotCommand(c, d) for c, d in commands])
             if os.environ.pop("_CLAUDE_TG_RESTARTED", None):
-                await app.bot.send_message(self.config.chat_id, "✅ Restart complete.")
+                restart_cid = int(os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", "0") or self.config.chat_id)
+                await app.bot.send_message(restart_cid, "✅ Restart complete.")
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = asyncio.create_task(self._watch_orphan_turns())

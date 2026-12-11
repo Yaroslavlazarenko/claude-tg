@@ -272,7 +272,8 @@ class ClaudeRunner:
     """
 
     def __init__(self, work_dir: str, model: str | None = None, max_budget: float | None = None,
-                 effort: str | None = None, ultracode: bool = False):
+                 effort: str | None = None, ultracode: bool = False,
+                 env_overrides: dict[str, str] | None = None):
         self.work_dir = work_dir
         self.model = model
         self.max_budget = max_budget
@@ -280,6 +281,7 @@ class ClaudeRunner:
         # ultracode is not an --effort value (that flag rejects it); it's a
         # session settings key. Enabling it = xhigh effort + dynamic workflows.
         self.ultracode = ultracode
+        self.env_overrides: dict[str, str] = dict(env_overrides or {})
         self.session_id: str | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.is_processing = False
@@ -360,7 +362,7 @@ class ClaudeRunner:
             cmd.extend(["--max-budget-usd", str(self.max_budget)])
 
         # IS_SANDBOX=1 разрешает --dangerously-skip-permissions под root.
-        proc_env = {**os.environ, "IS_SANDBOX": "1"}
+        proc_env = {**os.environ, "IS_SANDBOX": "1", **self.env_overrides}
         upstream_base = proc_env.get("ANTHROPIC_BASE_URL", "").strip()
         if upstream_base.startswith(("http://", "https://")):
             if self._header_proxy is None or self._header_proxy.upstream_url != upstream_base.rstrip("/"):

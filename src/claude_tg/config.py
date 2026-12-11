@@ -3,12 +3,33 @@ import os
 import sys
 
 
+def _parse_chat_ids(*raw_values: str) -> list[int]:
+    """Parse comma/whitespace-separated Telegram chat IDs, preserving order."""
+    ids: list[int] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        for part in raw.replace(" ", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            val = int(part)
+            if val and val not in ids:
+                ids.append(val)
+    return ids
+
+
 class Config:
     """Load and validate configuration from env vars."""
 
     def __init__(self):
         self.bot_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        self.chat_id: int = int(os.environ.get("TELEGRAM_CHAT_ID", "0"))
+        parsed_ids = _parse_chat_ids(
+            os.environ.get("TELEGRAM_CHAT_ID", ""),
+            os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", ""),
+        )
+        self.chat_id: int = parsed_ids[0] if parsed_ids else 0
+        self.allowed_chat_ids: set[int] = set(parsed_ids)
         self.work_dir: str = os.environ.get("CLAUDE_WORK_DIR", os.getcwd())
         self.verbose: bool = os.environ.get("CLAUDE_TG_VERBOSE", "0") == "1"
         self.model: str | None = os.environ.get("CLAUDE_TG_MODEL")
@@ -31,6 +52,22 @@ class Config:
         self.claude_update_notify: bool = (
             os.environ.get("CLAUDE_TG_CLAUDE_UPDATE_NOTIFY", "1") == "1"
         )
+
+    def is_chat_allowed(self, chat_id: int | None) -> bool:
+        """Return True if chat_id is the primary chat or in allowed_chat_ids."""
+        return bool(chat_id) and (
+            chat_id == self.chat_id or chat_id in self.allowed_chat_ids
+        )
+
+    def get_allowed_chat_ids(self) -> list[int]:
+        """Return all configured chat IDs with the primary chat_id first."""
+        ordered: list[int] = []
+        if self.chat_id:
+            ordered.append(self.chat_id)
+        for cid in sorted(self.allowed_chat_ids):
+            if cid and cid not in ordered:
+                ordered.append(cid)
+        return ordered
 
     def validate(self) -> list[str]:
         """Return list of validation errors. Empty = valid."""

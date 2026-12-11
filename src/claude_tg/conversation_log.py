@@ -79,7 +79,7 @@ class ConversationLog:
             except OSError:
                 pass
 
-    def log_user(self, text: str, files: list[dict] | None = None):
+    def log_user(self, text: str, files: list[dict] | None = None, chat_id: int | None = None):
         """User message from Telegram. `files` is a list of {file_id, filename, kind, path}.
 
         File metadata is logged so that uploads can be re-downloaded via the
@@ -88,44 +88,62 @@ class ConversationLog:
         entry: dict = {"role": "user", "text": text}
         if files:
             entry["files"] = files
+        if chat_id is not None:
+            entry["chat_id"] = chat_id
         self._write(entry)
 
-    def log_upload(self, meta: dict):
+    def log_upload(self, meta: dict, chat_id: int | None = None):
         """Persist a received file's metadata IMMEDIATELY on arrival, so its file_id is
         recoverable via list_recent_uploads even if the message is never flushed
         (e.g. download or processing failed). Deduped by file_id at read time."""
         if meta:
-            self._write({"role": "upload", "files": [meta]})
+            entry: dict = {"role": "upload", "files": [meta]}
+            if chat_id is not None:
+                entry["chat_id"] = chat_id
+            self._write(entry)
 
-    def log_assistant(self, text: str):
+    def log_assistant(self, text: str, chat_id: int | None = None):
         """Feanor's response (final text shown in TG)."""
         if text.strip():
-            self._write({"role": "assistant", "text": text})
+            entry: dict = {"role": "assistant", "text": text}
+            if chat_id is not None:
+                entry["chat_id"] = chat_id
+            self._write(entry)
 
-    def log_trigger(self, text: str, source: str = "", trigger_id: str = ""):
+    def log_trigger(self, text: str, source: str = "", trigger_id: str = "", chat_id: int | None = None):
         """Trigger prompt (heartbeat, worker, morning, evening, etc)."""
-        entry = {"role": "trigger", "text": text}
+        entry: dict = {"role": "trigger", "text": text}
         if source:
             entry["source"] = source
         if trigger_id:
             entry["trigger_id"] = trigger_id
+        if chat_id is not None:
+            entry["chat_id"] = chat_id
         self._write(entry)
 
-    def log_receipt(self, trigger_ids: list[str], ok: bool, reply: str):
+    def log_receipt(self, trigger_ids: list[str], ok: bool, reply: str, chat_id: int | None = None):
         """Processing that consumed these triggers has ended (not shown in TG)."""
-        self._write({"role": "receipt", "triggers": trigger_ids, "ok": ok, "reply": reply})
+        entry: dict = {"role": "receipt", "triggers": trigger_ids, "ok": ok, "reply": reply}
+        if chat_id is not None:
+            entry["chat_id"] = chat_id
+        self._write(entry)
 
-    def log_direct(self, text: str, source: str = ""):
+    def log_direct(self, text: str, source: str = "", chat_id: int | None = None):
         """DIRECT message (sent to TG without Claude processing)."""
-        entry = {"role": "direct", "text": text}
+        entry: dict = {"role": "direct", "text": text}
         if source:
             entry["source"] = source
+        if chat_id is not None:
+            entry["chat_id"] = chat_id
         self._write(entry)
 
-    def log_review(self, text: str):
+    def log_review(self, text: str, chat_id: int | None = None):
         """Review system message (sent to TG bypassing Claude)."""
         if text.strip():
-            self._write({"role": "review", "text": text})
+            entry: dict = {"role": "review", "text": text}
+            if chat_id is not None:
+                entry["chat_id"] = chat_id
+            self._write(entry)
 
     def get_recent(self, limit: int = 50, max_chars: int = 30000) -> list[dict]:
         """Read recent entries, respecting both count and size limits."""
