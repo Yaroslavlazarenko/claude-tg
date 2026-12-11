@@ -54,6 +54,11 @@ class _Error:
     message: str = ""
 
 
+@dataclass
+class _Cancelled:
+    """Turn was cancelled via cancel()."""
+
+
 class StreamParser:
     """Parse NDJSON stream events from Claude Code CLI."""
 
@@ -62,6 +67,8 @@ class StreamParser:
         self._context_window: int = 200_000  # Updated from modelUsage when available
 
     def parse(self, data: dict) -> RunnerEvent | None:
+        if not isinstance(data, dict):
+            return None
         event_type = data.get("type")
 
         if event_type == "system":
@@ -77,11 +84,21 @@ class StreamParser:
         return None
 
     def _parse_system(self, data: dict) -> RunnerEvent | None:
-        if data.get("subtype") == "init":
+        subtype = data.get("subtype")
+        if subtype == "init":
             return RunnerEvent(
                 type=EventType.INIT,
                 session_id=data.get("session_id", ""),
             )
+        if subtype == "compact_boundary":
+            meta = data.get("compact_metadata") or {}
+            pre = meta.get("pre_tokens")
+            post = meta.get("post_tokens")
+            if isinstance(pre, int) and isinstance(post, int):
+                msg = f"🗜 Context compacted: {pre:,} → {post:,} tokens"
+            else:
+                msg = "🗜 Context compacted"
+            return RunnerEvent(type=EventType.TEXT_DELTA, text=msg)
         return None
 
     def _parse_stream_event(self, data: dict) -> RunnerEvent | None:
@@ -108,19 +125,24 @@ class StreamParser:
 
     def _parse_assistant(self, data: dict) -> RunnerEvent | None:
         # Track per-turn input tokens from assistant message usage
-        msg = data.get("message", {})
-        usage = msg.get("usage", {})
-        turn_input = (
-            (usage.get("input_tokens") or 0)
-            + (usage.get("cache_read_input_tokens") or 0)
-            + (usage.get("cache_creation_input_tokens") or 0)
-        )
-        if turn_input > 0:
-            self._last_turn_input = turn_input
+        msg = data.get("message")
+        if not isinstance(msg, dict):
+            return None
+        usage = msg.get("usage") or {}
+        if isinstance(usage, dict):
+            turn_input = (
+                (usage.get("input_tokens") or 0)
+                + (usage.get("cache_read_input_tokens") or 0)
+                + (usage.get("cache_creation_input_tokens") or 0)
+            )
+            if turn_input > 0:
+                self._last_turn_input = turn_input
 
-        content = msg.get("content", [])
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return None
         for block in content:
-            if block.get("type") == "tool_use":
+            if isinstance(block, dict) and block.get("type") == "tool_use":
                 return RunnerEvent(
                     type=EventType.TOOL_USE,
                     tool_name=block.get("name", ""),
@@ -130,9 +152,14 @@ class StreamParser:
         return None
 
     def _parse_user(self, data: dict) -> RunnerEvent | None:
-        content = data.get("message", {}).get("content", [])
+        msg = data.get("message")
+        if not isinstance(msg, dict):
+            return None
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return None
         for block in content:
-            if block.get("type") == "tool_result":
+            if isinstance(block, dict) and block.get("type") == "tool_result":
                 raw = block.get("content", "")
                 # Multimodal results (e.g. Read on PNG) come as a list of
                 # content blocks. Flatten to a string so downstream logging /
@@ -257,7 +284,7 @@ class ClaudeRunner:
         self.process: asyncio.subprocess.Process | None = None
         self.is_processing = False
         self._parser = StreamParser()
-        self._event_queue: asyncio.Queue[RunnerEvent | _EOF | _Error] = asyncio.Queue()
+        self._event_queue: asyncio.Queue[RunnerEvent | _EOF | _Error | _Cancelled] = asyncio.Queue()
         self._reader_task: asyncio.Task | None = None
         self._header_proxy: HeaderCaptureProxy | None = None
         self._start_lock: asyncio.Lock = asyncio.Lock()
@@ -403,22 +430,29 @@ class ClaudeRunner:
 
                 try:
                     data = json.loads(line_str)
-                    event = self._parser.parse(data)
-                    if event:
-                        if event.type == EventType.TOOL_USE:
-                            logger.info("Tool call: %s(%s)", event.tool_name, json.dumps(event.tool_input, ensure_ascii=False)[:200])
-                        elif event.type == EventType.TOOL_RESULT:
-                            status = "error" if event.is_error else "ok"
-                            logger.info("Tool result: %s (%s, %d chars)", event.tool_name, status, len(event.text))
-                        if event.session_id and event.type in (EventType.INIT, EventType.RESULT):
-                            self.session_id = event.session_id
-                        if event.type == EventType.RESULT and not event.model and self._header_proxy:
-                            event.model = self._header_proxy.consume_last_routed_model() or ""
-                        await self._event_queue.put(event)
                 except json.JSONDecodeError:
                     await self._event_queue.put(
                         RunnerEvent(type=EventType.TEXT_DELTA, text=line_str)
                     )
+                    continue
+
+                try:
+                    event = self._parser.parse(data)
+                except Exception as e:
+                    logger.warning("Failed to parse stream event (%s): %s", e, line_str[:200])
+                    continue
+
+                if event:
+                    if event.type == EventType.TOOL_USE:
+                        logger.info("Tool call: %s(%s)", event.tool_name, json.dumps(event.tool_input, ensure_ascii=False)[:200])
+                    elif event.type == EventType.TOOL_RESULT:
+                        status = "error" if event.is_error else "ok"
+                        logger.info("Tool result: %s (%s, %d chars)", event.tool_name, status, len(event.text))
+                    if event.session_id and event.type in (EventType.INIT, EventType.RESULT):
+                        self.session_id = event.session_id
+                    if event.type == EventType.RESULT and not event.model and self._header_proxy:
+                        event.model = self._header_proxy.consume_last_routed_model() or ""
+                    await self._event_queue.put(event)
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -431,13 +465,17 @@ class ClaudeRunner:
             try:
                 item = await asyncio.wait_for(self._event_queue.get(), timeout=30)
             except asyncio.TimeoutError:
-                if self.process_alive:
+                reader_alive = self._reader_task is not None and not self._reader_task.done()
+                if self.process_alive and reader_alive:
                     continue  # Process running — tool may be blocking stdout
-                logger.error("Process dead and queue empty — ending turn")
+                logger.error("Process/reader dead and queue empty — ending turn")
                 yield RunnerEvent(
                     type=EventType.TEXT_DELTA,
                     text="\n❌ Process exited unexpectedly",
                 )
+                return
+
+            if isinstance(item, _Cancelled):
                 return
 
             if isinstance(item, _EOF):
@@ -559,6 +597,12 @@ class ClaudeRunner:
         finally:
             if self._header_proxy:
                 self._header_proxy.clear()
+            while not self._event_queue.empty():
+                try:
+                    self._event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            await self._event_queue.put(_Cancelled())
             self.is_processing = False
             self.process = None
 

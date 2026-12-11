@@ -2,7 +2,7 @@
 import asyncio
 import json
 import pytest
-from claude_tg.runner import StreamParser, RunnerEvent, EventType, ClaudeRunner, _EOF, _Error
+from claude_tg.runner import StreamParser, RunnerEvent, EventType, ClaudeRunner, _EOF, _Error, _Cancelled
 
 
 def make_text_delta(text: str) -> dict:
@@ -136,6 +136,27 @@ class TestStreamParser:
         )
         assert event is None
 
+    def test_user_string_content_does_not_crash(self):
+        # /compact emits user events with string content (summary and <local-command-stdout>)
+        assert self.parser.parse({
+            "type": "user",
+            "message": {"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"},
+        }) is None
+        assert self.parser.parse({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": "plain string"},
+        }) is None
+
+    def test_compact_boundary_emits_summary(self):
+        event = self.parser.parse({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {"trigger": "manual", "pre_tokens": 15000, "post_tokens": 3000},
+        })
+        assert event is not None
+        assert event.type == EventType.TEXT_DELTA
+        assert "15,000" in event.text and "3,000" in event.text
+
 
 class TestEventQueue:
     """Tests for the queue-based background reader methods."""
@@ -252,3 +273,10 @@ class TestEventQueue:
             remaining.append(runner._event_queue.get_nowait())
         assert len(remaining) == 2
         assert remaining[0].text == "turn2"
+
+    @pytest.mark.asyncio
+    async def test_read_until_result_stops_on_cancelled(self):
+        runner = self._make_runner()
+        await runner._event_queue.put(_Cancelled())
+        events = [e async for e in runner._read_until_result()]
+        assert events == []
