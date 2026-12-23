@@ -135,6 +135,62 @@ def _format_forward_origin(message) -> str | None:
     return None
 
 
+def _extract_rich_blocks(node) -> list[str]:
+    """Recursively collect plain text from structured rich_message payloads."""
+    out: list[str] = []
+    if isinstance(node, str):
+        if node.strip():
+            out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            out.extend(_extract_rich_blocks(item))
+    elif isinstance(node, dict):
+        for key in ("markdown", "text", "plain_text", "html", "code", "caption", "title"):
+            val = node.get(key)
+            if isinstance(val, str) and val.strip():
+                out.append(val)
+                return out
+        for key in ("blocks", "content", "items", "rows", "cells", "children", "header", "body", "elements"):
+            if key in node:
+                out.extend(_extract_rich_blocks(node[key]))
+    return out
+
+
+def _extract_rich_text(message) -> str | None:
+    """Extract text/markdown from a Bot API 10.3 incoming `rich_message`.
+
+    PTB 22.x does not know `rich_message`, so it lands in `message.api_kwargs`.
+    Returns extracted text, or None if the message has no `rich_message` payload.
+    """
+    rich = (getattr(message, "api_kwargs", None) or {}).get("rich_message")
+    if rich is None:
+        return None
+    if isinstance(rich, str):
+        return rich.strip() or "[rich_message]"
+    if isinstance(rich, dict):
+        for key in ("markdown", "text", "plain_text", "html"):
+            val = rich.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        parts = _extract_rich_blocks(rich)
+        if parts:
+            return "\n".join(parts).strip()
+        return f"[rich_message: {json.dumps(rich, ensure_ascii=False)[:1000]}]"
+    return str(rich).strip() or "[rich_message]"
+
+
+class _RichMessageFilter(filters.MessageFilter):
+    """Matches incoming Bot API 10.3 `rich_message` updates missing `message.text`."""
+
+    name = "filters.RICH_MESSAGE"
+
+    def filter(self, message) -> bool:
+        if message is None or getattr(message, "text", None):
+            return False
+        api_kwargs = getattr(message, "api_kwargs", None) or {}
+        return api_kwargs.get("rich_message") is not None
+
+
 class _ChatSession:
     """Per-chat Claude Code session, stream, and debounce/injection state."""
 
@@ -766,11 +822,7 @@ class ClaudeTelegramBot:
 
     # --- Message handling ---
 
-    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        chat = self._chat_for_update(update)
-        if not chat:
-            return
-
+    async def _ingest_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession, text: str, *, is_rich: bool = False):
         # Check if we're waiting for text input for ask_user_with_buttons "Other"
         if chat.waiting_text_for_askq:
             qid = chat.waiting_text_for_askq
@@ -780,20 +832,40 @@ class ClaudeTelegramBot:
                 try:
                     data = json.loads(queue_file.read_text(encoding="utf-8"))
                     data["status"] = "answered"
-                    data["answer"] = update.message.text
+                    data["answer"] = text
                     queue_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                    await update.message.reply_text(f"✅ {update.message.text}")
+                    await update.message.reply_text(f"✅ {text}")
                     return
                 except (json.JSONDecodeError, OSError):
                     pass
 
-        text = update.message.text
         fwd = _format_forward_origin(update.message)
-        logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}")
+        if is_rich:
+            rich = (getattr(update.message, "api_kwargs", None) or {}).get("rich_message")
+            keys = sorted(rich.keys()) if isinstance(rich, dict) else type(rich).__name__
+            logger.info(f"rich msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}, keys={keys}")
+        else:
+            logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}")
         if fwd:
             text = f"{fwd}:\n{text}"
         chat.buffer.append(text)
         await self._schedule_debounce(context, chat)
+
+    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+        await self._ingest_text(update, context, chat, update.message.text)
+
+    async def handle_rich_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle forwarded/incoming Bot API 10.3 `rich_message` updates."""
+        chat = self._chat_for_update(update)
+        if not chat or update.message is None:
+            return
+        text = _extract_rich_text(update.message)
+        if text is None:
+            return
+        await self._ingest_text(update, context, chat, text, is_rich=True)
 
     async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -1491,6 +1563,11 @@ class ClaudeTelegramBot:
         app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
         app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text)
+        )
+        # Bot API 10.3 rich_message (PTB 22.x stores it in message.api_kwargs,
+        # leaving message.text=None — e.g. when forwarding a reply from another bot)
+        app.add_handler(
+            MessageHandler(_RichMessageFilter(), self.handle_rich_message)
         )
         # Неизвестные слэш-команды (не наши) → форвард в Claude как есть.
         # Регистрируется ПОСЛЕ наших CommandHandler'ов, поэтому /clear, /review и
