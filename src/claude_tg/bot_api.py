@@ -159,6 +159,8 @@ async def _close(writer: asyncio.StreamWriter) -> None:
 class LocalApiMixin:
     """Localhost HTTP server: external triggers and the task API."""
 
+    _trigger_server: asyncio.Server | None = None
+
     async def _start_trigger_server(self, port: int) -> None:
         """Start localhost HTTP server for external triggers and Task management API."""
         token = self.config.api_token
@@ -200,8 +202,14 @@ class LocalApiMixin:
             if prompt:
                 await self._run_trigger(prompt, trigger_id)
 
-        await asyncio.start_server(handle, "127.0.0.1", port, limit=_MAX_HEAD)
+        self._trigger_server = await asyncio.start_server(handle, "127.0.0.1", port, limit=_MAX_HEAD)
         logger.info("Trigger server on 127.0.0.1:%d, callers need the token from %s", port, where)
+
+    def _stop_trigger_server(self) -> None:
+        """Refuse new connections. Those already open are still answered."""
+        if self._trigger_server:
+            self._trigger_server.close()
+            self._trigger_server = None
 
     async def _handle_task_request(self, request: _Request) -> tuple[str, dict]:
         """Run a Task API call (used by claude-tg-mcp); return the HTTP status and the JSON answer."""

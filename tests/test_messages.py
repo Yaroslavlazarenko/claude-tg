@@ -16,6 +16,7 @@ from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
 from claude_tg.media import MediaHandler
+from claude_tg.outbox import Outbox
 from claude_tg.runner import ClaudeRunner, EventType, RunnerEvent
 
 TOKEN = "123:SECRET-token"
@@ -464,6 +465,26 @@ class TestDelivery:
             await bot.cmd_cancel(u, self.ctx)
         await until(turn.done)
 
+    @pytest.mark.parametrize("button", ["cancel", "stop"])
+    async def test_buttons_work_while_claude_starts(self, bot, button):
+        async def starting(prompt):
+            await asyncio.sleep(60)
+            yield
+        self.runner.alive, self.runner.run = False, starting
+        await self.post(bot, "first")
+        await until(lambda: self.chat.stream and self.chat.stream.draft_id)
+        turn = self.chat.debounce_task
+        if button == "cancel":
+            press = MagicMock(data="claude_cancel", answer=AsyncMock(), from_user=MagicMock(id=1))
+            press.message = update("x").message
+            await bot.handle_cancel_callback(SimpleNamespace(callback_query=press), self.ctx)
+        else:
+            data = {"chat": {"id": 1}, "draft_id": self.chat.stream.draft_id}
+            await bot.handle_stop_generation(SimpleNamespace(api_kwargs={"stopped_message_generation": data}), self.ctx)
+        await until(turn.done)
+        assert ["Cancelled" in t for t in finals(self.ctx.bot)] == [True]
+        assert not self.runner.is_processing
+
     async def test_compact_does_not_hold_up_other_updates(self, bot):
         async with asyncio.timeout(1):
             await bot.cmd_compact(update("/compact"), self.ctx)
@@ -578,6 +599,22 @@ class TestShutdown:
         assert loop_task.cancelled() and stray.cancelled()
         assert asyncio.all_tasks() == {asyncio.current_task()}
 
+    async def test_local_api_accepts_nothing_during_the_shutdown(self, tmp_path):
+        bot, _ = make_bot(tmp_path, api_token="x" * 40)
+        await bot._start_trigger_server(0)
+        [listener] = bot._trigger_server.sockets
+        address = listener.getsockname()
+        seen = []
+
+        async def connect(chats):
+            try:
+                await asyncio.open_connection(*address)
+            except ConnectionRefusedError:
+                seen.append("refused")
+        bot._stop_claude = connect  # while the sessions are being stopped
+        await bot._end_sessions()
+        assert seen == ["refused"] * 2
+
     async def test_running_turn_ends_cleanly_and_is_saved(self, tmp_path, caplog):
         bot, ctx = make_bot(tmp_path)
         chat = session(bot, tmp_path)
@@ -595,6 +632,26 @@ class TestShutdown:
         [entry] = bot._read_restart_resume_entries()
         assert entry["last_prompt"] == "question"
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    async def test_answer_waits_in_the_outbox_if_telegram_hangs(self, tmp_path):
+        bot, ctx = make_bot(tmp_path)
+        chat = session(bot, tmp_path, chat_id=-100)
+        chat.buffer.append("question")
+        await bot._schedule_debounce(ctx, chat)
+        await until(lambda: chat.runner.prompts and chat.stream._current_msg)
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(60)
+        ctx.bot.do_api_request.side_effect = ctx.bot.edit_message_text.side_effect = hang
+        ctx.bot.send_message.side_effect = hang
+        chat.runner.say("Half an answer.")
+        app = bot.build_app()
+        async with asyncio.timeout(4):
+            await app.post_shutdown(app)
+        [queued] = Outbox(bot.outbox.path)._messages  # what the next start finds
+        assert "Half an answer." in queued.text and "Bot is restarting" in queued.text and queued.replaces == 5
+        [entry] = bot._read_restart_resume_entries()
+        assert entry["msg_cleaned"]  # the outbox replaces the live message, nobody else touches it
 
     async def test_turn_whose_claude_still_starts_is_cancelled(self, tmp_path):
         bot, ctx = make_bot(tmp_path)

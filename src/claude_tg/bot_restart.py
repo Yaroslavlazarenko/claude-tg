@@ -254,6 +254,7 @@ class RestartResumeMixin:
 
         A Claude process that still runs would keep the bot process from exiting.
         """
+        self._stop_trigger_server()  # it would accept prompts that nobody runs any more
         sessions = self._all_sessions()
         active = [c for c in sessions if c.runner.is_processing]
         alive = [c for c in sessions if c.runner.process_alive]
@@ -262,7 +263,8 @@ class RestartResumeMixin:
         await self._stop_claude(sessions)
         unmarked = []
         for chat, entry in zip(active, entries):
-            if chat in streaming and chat.stream is None:  # the turn has sent the note itself
+            if chat in streaming and (chat.stream is None or getattr(chat.stream, "_closed", False)):
+                # The turn itself has sent the note, or left it to the outbox if Telegram is down
                 self._upsert_restart_resume_entry(chat, msg_cleaned=True)
             else:
                 unmarked.append(self._mark_restarting(chat, entry, bot))

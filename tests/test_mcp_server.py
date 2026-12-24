@@ -1,5 +1,6 @@
 """Tests for the MCP server send_telegram_file tool."""
 import os
+from pathlib import Path
 import asyncio
 from unittest.mock import AsyncMock, patch, MagicMock
 
@@ -291,12 +292,14 @@ class TestRedownload:
         tg_file = MagicMock(file_path=file_path, download_to_drive=AsyncMock())
         mock_bot = _mock_bot()
         mock_bot.get_file = AsyncMock(return_value=tg_file)
-        uploads = MagicMock(upload_dir=str(tmp_path))
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "CLAUDE_WORK_DIR": str(tmp_path)}
 
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok"}, clear=False), \
-             patch("telegram.Bot", return_value=mock_bot), \
-             patch("claude_tg.media.MediaHandler", return_value=uploads):
-            result = asyncio.run(redownload_telegram_file("BQACAgIAAxkBAAIB", filename))
+        with patch.dict(os.environ, env, clear=False), patch("telegram.Bot", return_value=mock_bot):
+            results = [asyncio.run(redownload_telegram_file("BQACAgIAAxkBAAIB", filename)) for _ in range(2)]
 
-        tg_file.download_to_drive.assert_awaited_once_with(str(tmp_path / expected))
-        assert result == f"Downloaded to {tmp_path / expected}"
+        paths = [Path(call.args[0]) for call in tg_file.download_to_drive.await_args_list]
+        assert results == [f"Downloaded to {p}" for p in paths]
+        assert [p.name for p in paths] == [expected] * 2
+        # Below the folder that the bot cleans up, and not in each other's way
+        assert {p.parent.parent for p in paths} == {tmp_path / "claude-tg-uploads"}
+        assert paths[0] != paths[1]
