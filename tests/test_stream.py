@@ -33,7 +33,8 @@ class TestMessageChain:
         chain = MessageChain(max_length=200)
         chain.append_text("some text\n")
         chain.append_tool_call("📂 Read: main.py")
-        assert "📂 Read: main.py" in chain.current_text
+        assert chain.current_text == "some text"
+        assert "📂 Read: main.py" in chain.render_live(draft=True)
 
     def test_footer(self):
         chain = MessageChain(max_length=200)
@@ -49,9 +50,10 @@ class TestMessageChain:
         chain.append_text("Done!\n")
 
         compact = chain.render()
-        assert "🛠 3 tools · last: ▶️ Bash: pytest" in compact
+        assert "Bash: pytest" not in compact
         assert "Read: a.py" not in compact
         assert "Done!" in compact
+        assert "3 tools" in chain.render_live(draft=True)
 
         chain.tool_mode = "full"
         full = chain.render()
@@ -65,14 +67,14 @@ class TestMessageChain:
         assert "Read: a.py" not in off
         assert "Bash: pytest" not in off
         assert "tools · last:" not in off
-        assert off == "Done!\n"
+        assert off == "Done!"
 
     def test_compact_single_tool_singular(self):
         chain = MessageChain(max_length=200, tool_mode="compact")
         chain.append_tool_call("📂 Read: main.py")
-        assert chain.current_text == "🛠 1 tool · last: 📂 Read: main.py\n"
+        assert chain.current_text == "🛠 1 tool · last: 📂 Read: main.py"
 
-    def test_compact_collapses_contiguous_runs(self):
+    def test_compact_keeps_tool_calls_out_of_the_text(self):
         chain = MessageChain(max_length=500, tool_mode="compact")
         chain.append_tool_call("📂 Read: a.py")
         chain.append_tool_call("📂 Read: b.py")
@@ -80,11 +82,7 @@ class TestMessageChain:
         chain.append_tool_call("✏️ Edit: c.py")
         chain.append_text("End")
 
-        text = chain.current_text
-        assert "🛠 2 tools · last: 📂 Read: b.py" in text
-        assert "Middle\n" in text
-        assert "🛠 1 tool · last: ✏️ Edit: c.py" in text
-        assert text.endswith("End")
+        assert chain.current_text == "Middle\n\nEnd"
 
     def test_split_on_marker(self):
         chain = MessageChain(max_length=500, tool_mode="compact")

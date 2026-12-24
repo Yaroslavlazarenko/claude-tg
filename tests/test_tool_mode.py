@@ -112,7 +112,7 @@ def test_live_toggle_callback_rerenders_active_stream(tmp_path, monkeypatch):
         msg = await stream.start()
         await stream.push_tool_call("📂 Read: a.py")
         await stream.push_tool_call("✏️ Edit: b.py")
-        assert "🛠 2 tools · last: ✏️ Edit: b.py" in msg.text
+        assert msg.text == "<i>⏳ ✏️ Edit: b.py · 2 tools</i>"
 
         chat = bot._get_chat(-100555)
         chat.stream = stream
@@ -135,13 +135,13 @@ def test_live_toggle_callback_rerenders_active_stream(tmp_path, monkeypatch):
         # Toggle full -> off (no text yet -> ⏳ Thinking...)
         await bot.handle_tools_callback(update, SimpleNamespace())
         assert bot.get_tool_mode(-100555) == "off"
-        assert msg.text == "⏳ Thinking..."
+        assert msg.text == "<i>⏳ Thinking…</i>"
         assert msg.edits[-1][1].inline_keyboard[0][1].text == "🙈 Tools: off"
 
         # Toggle off -> compact
         await bot.handle_tools_callback(update, SimpleNamespace())
         assert bot.get_tool_mode(-100555) == "compact"
-        assert "🛠 2 tools · last: ✏️ Edit: b.py" in msg.text
+        assert msg.text == "<i>⏳ ✏️ Edit: b.py · 2 tools</i>"
 
     asyncio.run(run())
 
@@ -162,16 +162,14 @@ def test_finalize_respects_tool_mode(tmp_path, monkeypatch):
         assert "Answer" in msg.text
         assert "⏱ 2s" in msg.text
 
-        # compact mode: tools collapsed in final message too
+        # compact mode: tool calls are only shown while running
         s2 = TelegramStream(tg_bot, -100555, update_interval=0, tool_mode="compact")
         msg2 = await s2.start()
         await s2.push_tool_call("📂 Read: a.py")
         await s2.push_tool_call("✏️ Edit: b.py")
         await s2.push_text("Answer")
         await s2.finalize(footer="⏱ 3s")
-        assert "🛠 2 tools · last: ✏️ Edit: b.py" in msg2.text
-        assert "Read: a.py" not in msg2.text
-        assert "Answer" in msg2.text
+        assert msg2.text == "Answer\n\n<i>⏱ 3s</i>"
 
     asyncio.run(run())
 

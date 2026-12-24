@@ -1,6 +1,11 @@
 """Configuration from environment variables."""
+import logging
 import os
+from functools import cached_property
 
+from .api_token import load_or_create_token
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TASK_EVENT_MAX_CHARS = 24000
 
@@ -69,6 +74,20 @@ class Config:
         self.task_event_max_chars: int = (
             parsed_task_event_max if parsed_task_event_max > 0 else DEFAULT_TASK_EVENT_MAX_CHARS
         )
+
+    @cached_property
+    def api_token(self) -> str:
+        """Token for the local HTTP API; "" means that the API has to stay off.
+
+        Resolved on first use, so that creating a Config does not write any files.
+        """
+        if not self.trigger_port:
+            return ""
+        try:
+            return load_or_create_token(self.work_dir)
+        except (OSError, ValueError) as e:
+            logger.error("No API token, so triggers and the task API stay off: %s", e)
+            return ""
 
     def is_chat_allowed(self, chat_id: int | None) -> bool:
         """Return True if chat_id is the primary chat or in allowed_chat_ids."""
