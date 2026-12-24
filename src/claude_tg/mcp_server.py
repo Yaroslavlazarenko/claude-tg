@@ -451,13 +451,28 @@ async def message_task(thread_id: int, message: str) -> str:
     )
 
 
+def _env_task_id() -> int:
+    """Return task id from TELEGRAM_THREAD_ID or CLAUDE_TG_TASK_ID (0 if unset/invalid)."""
+    for var in ("TELEGRAM_THREAD_ID", "CLAUDE_TG_TASK_ID"):
+        raw = (os.environ.get(var) or "").strip()
+        if not raw:
+            continue
+        try:
+            tid = int(raw)
+        except ValueError:
+            continue
+        if tid > 1:
+            return tid
+    return 0
+
+
 @mcp.tool()
 async def set_task_status(status: str, summary: str = "", thread_id: int = 0) -> str:
     """Update a Task's status ('working', 'needs_input', or 'done') and notify the main chat when waiting for input or done.
 
-    Inside a Task topic, thread_id defaults to TELEGRAM_THREAD_ID automatically.
+    Inside a Task session, thread_id defaults to TELEGRAM_THREAD_ID or CLAUDE_TG_TASK_ID automatically.
     """
-    tid = int(thread_id) if thread_id else int(os.environ.get("TELEGRAM_THREAD_ID", "0") or "0")
+    tid = int(thread_id) if thread_id else _env_task_id()
     if tid <= 1:
         return json.dumps({"error": "thread_id is required when called outside a Task topic"}, ensure_ascii=False)
     payload: dict = {"status": status, "summary": summary}

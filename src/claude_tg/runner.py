@@ -572,17 +572,33 @@ class ClaudeRunner:
         has_task_api = bool(raw_port and raw_port != "0")
         duet_prompt: str | None = None
         if is_task:
-            duet_prompt = (
-                "You are running inside a dedicated Telegram Forum Topic Task "
-                f"(thread_id={self.env_overrides.get('TELEGRAM_THREAD_ID', '')}). "
-                "Work autonomously and finish as much independent work as possible before asking the user. "
-                "This task topic is a full independent session: use subagents (`Agent`, including parallel "
-                "`Explore` or worker calls) whenever it speeds up searching across multiple files/sources, "
-                "provides independent verification, or keeps your context clean. "
-                "If blocked on a decision or approval (without ask_user_with_buttons), call "
-                "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
-                "When you finish your final reply, the bot automatically marks this task `done` and notifies the main chat."
-            )
+            raw_thread_id = (self.env_overrides.get("TELEGRAM_THREAD_ID") or "").strip()
+            task_id = raw_thread_id or (self.env_overrides.get("CLAUDE_TG_TASK_ID") or "").strip()
+            if raw_thread_id:
+                duet_prompt = (
+                    "You are running inside a dedicated Telegram Forum Topic Task "
+                    f"(thread_id={raw_thread_id}). "
+                    "Work autonomously and finish as much independent work as possible before asking the user. "
+                    "This task topic is a full independent session: use subagents (`Agent`, including parallel "
+                    "`Explore` or worker calls) whenever it speeds up searching across multiple files/sources, "
+                    "provides independent verification, or keeps your context clean. "
+                    "If blocked on a decision or approval (without ask_user_with_buttons), call "
+                    "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
+                    "When you finish your final reply, the bot automatically marks this task `done` and notifies the main chat."
+                )
+            else:
+                duet_prompt = (
+                    "You are running as a headless background Task "
+                    f"(task_id={task_id}) with no separate Telegram topic. "
+                    "Work autonomously and finish as much independent work as possible before asking the user. "
+                    "This background task is a full independent session: use subagents (`Agent`, including parallel "
+                    "`Explore` or worker calls) whenever it speeds up searching across multiple files/sources, "
+                    "provides independent verification, or keeps your context clean. "
+                    "Do NOT send progress chatter directly to Telegram (avoid `send_telegram_message` / `ask_user_with_buttons`). "
+                    "If blocked on a decision or approval, call "
+                    "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
+                    "When you finish your final reply, the bot automatically marks this task `done` and wakes the main chat with your result."
+                )
         elif is_supergroup or has_task_api:
             duet_prompt = (
                 "You are the main Telegram thread (Claude Duet-style). "

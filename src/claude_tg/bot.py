@@ -25,7 +25,7 @@ from telegram.ext import (
     filters,
 )
 
-from .config import Config
+from .config import Config, DEFAULT_TASK_EVENT_MAX_CHARS
 from .runner import ClaudeRunner, EventType
 from .stream import (
     TelegramStream,
@@ -131,6 +131,50 @@ class _LazyStream:
 
     def owns_draft(self, draft_id) -> bool:
         return self._real is not None and self._real.owns_draft(draft_id)
+
+
+class _HeadlessStream:
+    """No-op stream for background tasks without a Telegram Forum Topic.
+
+    Implements the same async interface as TelegramStream/_LazyStream so
+    _process_buffer and _stream_turn still collect replies, activity, cost,
+    logs, and wake the main chat — without emitting messages, drafts,
+    subagent progress messages, or silence pulses into the main chat.
+    """
+
+    def __init__(self, bot=None, chat_id: int = 0, message_thread_id: int | None = None):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.message_thread_id = None
+        self.current_message_id: int | None = None
+        self._current_msg = None
+        self._first_msg = None
+        self.chain = None
+        self.is_headless = True
+
+    async def start(self):
+        return None
+
+    async def set_tool_mode(self, mode: str, reply_markup=None):
+        return None
+
+    async def push_text(self, text: str):
+        return None
+
+    async def push_tool_call(self, line: str):
+        return None
+
+    async def push_tool_result(self, html: str):
+        return None
+
+    async def start_new_message(self):
+        return None
+
+    async def finalize(self, footer: str = "", cancelled: bool = False):
+        return None
+
+    def owns_draft(self, draft_id) -> bool:
+        return False
 
 
 def _format_forward_origin(message) -> str | None:
@@ -257,8 +301,10 @@ _TASK_STATUS_ICONS = {
     "closed": "🗄",
 }
 _VALID_TASK_STATUSES = {"working", "needs_input", "done", "idle", "closed"}
-_TASK_EVENT_MAX_CHARS = 8000
+_TASK_EVENT_MAX_CHARS = DEFAULT_TASK_EVENT_MAX_CHARS
+_MAX_TASK_REPORTS = 50
 _MAX_CLOSED_TASKS = 50
+_HEADLESS_TASK_ID_BASE = 900_000_001
 _RESTART_RESUME_MAX_AGE_SECONDS = 15 * 60
 _RESTART_RESUME_MAX_ATTEMPTS = 2
 _RESTART_RESUME_DELAY_SECONDS = 1.5
@@ -297,13 +343,16 @@ class _ChatSession:
         thread_id: int | None = None,
         title: str = "",
         work_dir: str | None = None,
+        has_topic: bool = True,
     ):
         self.chat_id = chat_id
         self.thread_id: int | None = normalize_thread_id(thread_id)
+        self.has_topic: bool = bool(has_topic) if self.thread_id is not None else False
         self.title: str = title
         self.work_dir: str = work_dir or config.work_dir
         self.status: str = "idle"  # idle | working | needs_input | done | closed
         self.status_note: str = ""
+        self.fallback_reason: str = ""
         self.topic_deleted: bool = False
         self.last_topic_title: str = ""
         self.current_activity: str = ""
@@ -319,8 +368,10 @@ class _ChatSession:
 
         if self.thread_id is not None:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}_{self.thread_id}.json"
-            env_overrides["TELEGRAM_THREAD_ID"] = str(self.thread_id)
             env_overrides["CLAUDE_TG_IS_TASK"] = "1"
+            env_overrides["CLAUDE_TG_TASK_ID"] = str(self.thread_id)
+            if self.has_topic:
+                env_overrides["TELEGRAM_THREAD_ID"] = str(self.thread_id)
         else:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
 
@@ -331,7 +382,7 @@ class _ChatSession:
             env_overrides=env_overrides or None,
             session_state_path=session_state_path,
         )
-        self.stream: TelegramStream | None = None
+        self.stream: TelegramStream | _LazyStream | _HeadlessStream | None = None
         self.last_activity: float = time.time()
         self.session_cost: float = 0.0
 
@@ -380,6 +431,7 @@ class _ChatSession:
         data = {
             "chat_id": self.chat_id,
             "thread_id": self.thread_id,
+            "has_topic": self.has_topic,
             "title": self.title or (f"Task {self.thread_id}" if self.thread_id else "Main"),
             "work_dir": self.work_dir,
             "status": effective_status,
@@ -392,9 +444,12 @@ class _ChatSession:
             "last_reply": self.last_reply[:1000],
             "session_cost_usd": round(self.session_cost, 4),
         }
-        link = _topic_link(self.chat_id, self.thread_id, bot_username=bot_username)
-        if link:
-            data["topic_link"] = link
+        if self.fallback_reason:
+            data["fallback_reason"] = self.fallback_reason
+        if self.has_topic:
+            link = _topic_link(self.chat_id, self.thread_id, bot_username=bot_username)
+            if link:
+                data["topic_link"] = link
         if include_events:
             data["recent_events"] = list(self.recent_events)
         return data
@@ -541,12 +596,14 @@ class ClaudeTelegramBot:
                     thread_id=tid,
                     title=str(item.get("title") or ""),
                     work_dir=item.get("work_dir") or self.config.work_dir,
+                    has_topic=bool(item.get("has_topic", True)),
                 )
                 saved_status = str(item.get("status") or "idle")
                 if saved_status in ("running", "working"):
                     saved_status = "idle"
                 session.status = saved_status
                 session.status_note = str(item.get("status_note") or "")
+                session.fallback_reason = str(item.get("fallback_reason") or "")
                 session.topic_deleted = bool(item.get("topic_deleted", False))
                 session.last_prompt = str(item.get("last_prompt") or "")
                 session.last_reply = str(item.get("last_reply") or "")
@@ -585,6 +642,7 @@ class ClaudeTelegramBot:
                 entry = {
                     "chat_id": t.chat_id,
                     "thread_id": t.thread_id,
+                    "has_topic": t.has_topic,
                     "title": t.title,
                     "work_dir": t.work_dir,
                     "status": "idle" if t.status in ("running", "working") else t.status,
@@ -593,6 +651,8 @@ class ClaudeTelegramBot:
                     "last_reply": t.last_reply[:1000],
                     "last_activity": t.last_activity,
                 }
+                if t.fallback_reason:
+                    entry["fallback_reason"] = t.fallback_reason
                 if t.topic_deleted:
                     entry["topic_deleted"] = True
                 data.append(entry)
@@ -924,6 +984,16 @@ class ClaudeTelegramBot:
         if cid not in self._chats:
             self._chats[cid] = _ChatSession(cid, self.config)
         return self._chats[cid]
+
+    def _allocate_headless_task_id(self) -> int:
+        """Allocate a unique positive task id outside typical Telegram topic ids."""
+        existing = {tid for (_, tid) in self._tasks.keys()}
+        existing.update(t.thread_id for t in self._tasks.values() if t.thread_id is not None)
+        next_id = _HEADLESS_TASK_ID_BASE
+        for tid in existing:
+            if tid >= next_id:
+                next_id = tid + 1
+        return next_id
 
     def _find_task(self, thread_id: int, chat_id: int | None = None) -> _ChatSession | None:
         tid = normalize_thread_id(thread_id)
@@ -1847,12 +1917,15 @@ class ClaudeTelegramBot:
         recent_sigs: list[str] = []
         last_tool_summary = ""
         pulse_count = 0
-        subagents = SubagentStreamer(
-            stream.bot,
-            stream.chat_id,
-            message_thread_id=getattr(stream, "message_thread_id", None),
-            work_dir=chat.work_dir,
-        )
+        is_headless = bool(getattr(stream, "is_headless", False)) or (chat.is_task and not chat.has_topic)
+        subagents = None
+        if not is_headless:
+            subagents = SubagentStreamer(
+                stream.bot,
+                stream.chat_id,
+                message_thread_id=getattr(stream, "message_thread_id", None),
+                work_dir=chat.work_dir,
+            )
 
         async def _silence_watchdog():
             nonlocal pulse_count
@@ -1877,7 +1950,7 @@ class ClaudeTelegramBot:
                     logger.warning("Silence pulse send failed: %s", e)
                 pulse_count += 1
 
-        watchdog = asyncio.create_task(_silence_watchdog())
+        watchdog = None if is_headless else asyncio.create_task(_silence_watchdog())
         try:
             async for event in events:
                 self._mark_turn_event(chat=chat)
@@ -1889,7 +1962,8 @@ class ClaudeTelegramBot:
                     if event.tool_name in ("Agent", "Task"):
                         _inp = event.tool_input or {}
                         desc = _inp.get("description", "")
-                        await subagents.start(event.tool_id, desc, _inp.get("subagent_type", ""))
+                        if subagents is not None:
+                            await subagents.start(event.tool_id, desc, _inp.get("subagent_type", ""))
                         last_tool_name = event.tool_name
                         tool_count += 1
                         chat.current_activity = f"subagent: {desc[:80]}"
@@ -1924,7 +1998,7 @@ class ClaudeTelegramBot:
                 elif event.type == EventType.TOOL_RESULT:
                     status_tag = "err" if event.is_error else "ok"
                     chat.record_event("RESULT", f"{status_tag} ({len(event.text)} chars): {event.text[:100]}")
-                    if event.tool_id and subagents.tracks(event.tool_id):
+                    if subagents is not None and event.tool_id and subagents.tracks(event.tool_id):
                         await subagents.finish(event.tool_id)
                         last_tool_name = ""
                         continue
@@ -1968,24 +2042,38 @@ class ClaudeTelegramBot:
             chat.turn_replies.append(partial)
             return False
         finally:
-            await subagents.finish_all()
-            watchdog.cancel()
-            try:
-                await watchdog
-            except (asyncio.CancelledError, Exception):
-                pass
+            if subagents is not None:
+                await subagents.finish_all()
+            if watchdog is not None:
+                watchdog.cancel()
+                try:
+                    await watchdog
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     def _new_stream(
-        self, context, chat_id: int | None = None, thread_id: int | None = None
-    ) -> TelegramStream:
+        self,
+        context,
+        chat_id: int | None = None,
+        thread_id: int | None = None,
+        *,
+        headless: bool = False,
+    ) -> TelegramStream | _HeadlessStream:
         cid = chat_id if chat_id is not None else self.config.chat_id
+        tid = normalize_thread_id(thread_id)
+        if not headless and tid is not None:
+            task = self._tasks.get((cid, tid))
+            if task is not None and not task.has_topic:
+                headless = True
+        if headless:
+            return _HeadlessStream(bot=getattr(context, "bot", None), chat_id=cid)
         mode = self.get_tool_mode(cid)
         return TelegramStream(
             bot=context.bot,
             chat_id=cid,
             update_interval=self.config.update_interval,
             reply_markup=self._stream_keyboard(cid),
-            message_thread_id=thread_id,
+            message_thread_id=tid,
             tool_mode=mode,
         )
 
@@ -2041,7 +2129,12 @@ class ClaudeTelegramBot:
             if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
                 self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
-            stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
+            stream = self._new_stream(
+                context,
+                chat_id=chat.chat_id,
+                thread_id=chat.thread_id,
+                headless=(chat.is_task and not chat.has_topic),
+            )
             chat.stream = stream
             self._upsert_restart_resume_entry(chat)
             await stream.start()
@@ -2066,7 +2159,7 @@ class ClaudeTelegramBot:
                     finalized = True
                 except Exception:
                     pass
-            if not finalized:
+            if not finalized and not (chat.is_task and not chat.has_topic):
                 kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
                 try:
                     await context.bot.send_message(
@@ -2113,7 +2206,12 @@ class ClaudeTelegramBot:
                     break
             logger.info("Streaming pending turn from mid-turn injection (chat=%s, thread=%s)", chat.chat_id, chat.thread_id)
             chat.pending_injections = max(0, chat.pending_injections - 1)
-            stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
+            stream = self._new_stream(
+                context,
+                chat_id=chat.chat_id,
+                thread_id=chat.thread_id,
+                headless=(chat.is_task and not chat.has_topic),
+            )
             chat.stream = stream
             await stream.start()
             got_result = await self._stream_turn(
@@ -2141,12 +2239,15 @@ class ClaudeTelegramBot:
                     self._write_turn_state(force=True, chat=chat)
                     logger.info("Orphan turn (chat=%s, thread=%s): streaming pending events to Telegram", chat.chat_id, chat.thread_id)
                     ctx = type("_Ctx", (), {"bot": self._app.bot})()
-                    stream = _LazyStream(
-                        lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id, thread_id=c.thread_id),
-                        bot=self._app.bot,
-                        chat_id=chat.chat_id,
-                        message_thread_id=chat.thread_id,
-                    )
+                    if chat.is_task and not chat.has_topic:
+                        stream = _HeadlessStream(bot=self._app.bot, chat_id=chat.chat_id)
+                    else:
+                        stream = _LazyStream(
+                            lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id, thread_id=c.thread_id),
+                            bot=self._app.bot,
+                            chat_id=chat.chat_id,
+                            message_thread_id=chat.thread_id,
+                        )
                     chat.stream = stream
                     got_result = False
                     try:
@@ -2330,7 +2431,7 @@ class ClaudeTelegramBot:
         return self.config.chat_id
 
     async def _sync_topic_title(self, task: _ChatSession, bot=None) -> None:
-        if not task.is_task or not task.thread_id or task.status == "closed":
+        if not task.is_task or not task.has_topic or not task.thread_id or task.status == "closed":
             return
         tg_bot = bot or (self._app.bot if self._app else None)
         if not tg_bot or not hasattr(tg_bot, "edit_forum_topic"):
@@ -2364,7 +2465,7 @@ class ClaudeTelegramBot:
         if len(snippet) > 260:
             snippet = snippet[:257] + "…"
         label = task.title or f"Task {task.thread_id}"
-        link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
+        link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username) if task.has_topic else ""
         tail = f"\n{link}" if link else ""
         if status == "needs_input":
             msg = f"⏳ [{label}] Ждёт ответа: {snippet}{tail}" if snippet else f"⏳ [{label}] Ждёт ответа{tail}"
@@ -2381,6 +2482,52 @@ class ClaudeTelegramBot:
         except Exception as e:
             logger.warning("Failed to notify main chat about task %s: %s", task.thread_id, e)
 
+    def _save_task_report(self, thread_id: int | None, text: str) -> Path | None:
+        """Persist an untruncated task report to {work_dir}/data/task_reports/ and prune old files."""
+        reports_dir = Path(self.config.work_dir) / "data" / "task_reports"
+        try:
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            ts = f"{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{time.time_ns() % 1_000_000_000:09d}"
+            tid = thread_id if thread_id is not None else "unknown"
+            path = reports_dir / f"task_{tid}_{ts}.md"
+            if path.exists():
+                path = reports_dir / f"task_{tid}_{ts}_{uuid.uuid4().hex[:6]}.md"
+            path.write_text(text, encoding="utf-8")
+        except OSError as e:
+            logger.warning("Failed to save full task report for task %s: %s", thread_id, e)
+            return None
+
+        try:
+            existing = sorted(
+                (p for p in reports_dir.glob("task_*.md") if p.is_file()),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+            )
+            excess = len(existing) - _MAX_TASK_REPORTS
+            if excess > 0:
+                for old in existing[:excess]:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+        except OSError as e:
+            logger.warning("Failed to prune old task reports: %s", e)
+
+        return path
+
+    def _truncate_task_event_text(
+        self, thread_id: int | None, text: str, limit: int
+    ) -> str:
+        """Truncate text exceeding limit, saving the full report to disk when possible."""
+        if len(text) <= limit:
+            return text
+        total = len(text)
+        saved_path = self._save_task_report(thread_id, text)
+        if saved_path is not None:
+            marker = f"\n… [truncated, total {total} chars; full report: {saved_path}]"
+        else:
+            marker = f"\n… [truncated, total {total} chars]"
+        return text[:limit].rstrip() + marker
+
     def _format_task_event_trigger(
         self,
         task: _ChatSession,
@@ -2388,46 +2535,70 @@ class ClaudeTelegramBot:
         summary: str = "",
     ) -> str:
         label = task.title or f"Task {task.thread_id}"
-        link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
-        link_part = f" ({link})" if link else ""
-        header = f'[TASK EVENT] Task #{task.thread_id} "{label}"{link_part} status={status}'
+        if task.has_topic:
+            link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
+            tag_part = f" ({link})" if link else ""
+        else:
+            tag_part = " (background)"
+        header = f'[TASK EVENT] Task #{task.thread_id} "{label}"{tag_part} status={status}'
 
         parts = [header]
         note = (task.status_note or "").strip()
         raw_summary = (summary or "").strip()
         full_reply = (task.last_reply or "").strip()
+        max_chars = self.config.task_event_max_chars or _TASK_EVENT_MAX_CHARS
 
         if note and note != raw_summary and note != full_reply:
             parts.append(f"Status note: {note}")
 
         body = raw_summary or full_reply
-        if body:
-            if len(body) > _TASK_EVENT_MAX_CHARS:
-                total = len(body)
-                body = body[:_TASK_EVENT_MAX_CHARS].rstrip() + f"\n… [truncated, total {total} chars]"
-            label_body = "Question/note" if status == "needs_input" else "Result"
-            parts.append(f"{label_body}:\n{body}")
+        has_separate_reply = bool(full_reply and full_reply != raw_summary and raw_summary)
+        if has_separate_reply:
+            min_reply = min(max_chars // 2, max(500, max_chars // 4))
+            body_limit = max(min_reply, max_chars - min(len(full_reply), min_reply))
+        else:
+            min_reply = 0
+            body_limit = max_chars
 
-        if full_reply and full_reply != raw_summary and raw_summary:
-            reply_body = full_reply
-            remaining = max(500, _TASK_EVENT_MAX_CHARS - len(raw_summary))
-            if len(reply_body) > remaining:
-                total = len(reply_body)
-                reply_body = reply_body[:remaining].rstrip() + f"\n… [truncated, total {total} chars]"
+        if body:
+            body_shown_len = min(len(body), body_limit)
+            body_text = self._truncate_task_event_text(task.thread_id, body, body_limit)
+            label_body = "Question/note" if status == "needs_input" else "Result"
+            parts.append(f"{label_body}:\n{body_text}")
+        else:
+            body_shown_len = 0
+
+        if has_separate_reply:
+            remaining = max(min_reply, max_chars - body_shown_len)
+            reply_body = self._truncate_task_event_text(task.thread_id, full_reply, remaining)
             parts.append(f"Last reply:\n{reply_body}")
 
         if status == "needs_input":
-            parts.append(
-                "Instruction: This background task is waiting for the user's decision or input. "
-                "Briefly summarize the context and clearly ask the user in this chat (include the topic link). "
-                "Once they respond, forward their answer with `message_task`."
-            )
+            if task.has_topic:
+                parts.append(
+                    "Instruction: This background task is waiting for the user's decision or input. "
+                    "Briefly summarize the context and clearly ask the user in this chat (include the topic link). "
+                    "Once they respond, forward their answer with `message_task`."
+                )
+            else:
+                parts.append(
+                    "Instruction: This headless background task (no separate topic) is waiting for the user's decision or input. "
+                    "Briefly summarize the context and clearly ask the user in this chat. "
+                    "Once they respond, forward their answer with `message_task`."
+                )
         else:
-            parts.append(
-                "Instruction: Read the task result above and send the user a concise summary "
-                "with the topic link. If the task is completely finished, optionally close it with "
-                "`close_task` or ask the user if anything else is needed."
-            )
+            if task.has_topic:
+                parts.append(
+                    "Instruction: Read the task result above and send the user a concise summary "
+                    "with the topic link. If the task is completely finished, optionally close it with "
+                    "`close_task` or ask the user if anything else is needed."
+                )
+            else:
+                parts.append(
+                    "Instruction: Read the background task result above (no separate topic) and send the user "
+                    "a concise summary here. If the task is completely finished, optionally close it with "
+                    "`close_task` or ask the user if anything else is needed."
+                )
         return "\n\n".join(parts)
 
     async def _wake_main_chat_for_task(
@@ -2550,66 +2721,75 @@ class ClaudeTelegramBot:
         requested_cid = int(chat_id) if chat_id else 0
         if requested_cid > 0 or (not requested_cid and self.config.chat_id > 0):
             await self._refresh_bot_topic_info(force=(self._has_topics_enabled is not True))
-        cid = requested_cid if requested_cid else self._default_tasks_chat_id()
-        if cid > 0 and self._has_topics_enabled is not True:
+
+        clean_title = (title or "Task").strip()[:120]
+        use_topic = True
+        fallback_reason = ""
+        target_cid = requested_cid if requested_cid else self._default_tasks_chat_id()
+
+        if requested_cid < 0:
+            target_cid = requested_cid
+        elif target_cid > 0 and self._has_topics_enabled is not True:
             sg = self._fallback_supergroup_chat_id()
             if sg is not None:
-                cid = sg
+                target_cid = sg
             else:
-                handle = f"@{self._bot_username}" if self._bot_username else "the bot"
-                raise PermissionError(
-                    f"Private chat topics are not enabled for {handle}. "
-                    "Enable Threaded Mode / Topics in @BotFather (Bot Settings → Threaded Mode), "
-                    "or configure a supergroup chat_id (< 0)."
+                use_topic = False
+                target_cid = requested_cid or self.config.chat_id
+                fallback_reason = "topics_unavailable"
+
+        tid: int
+        if use_topic:
+            try:
+                topic = await self._app.bot.create_forum_topic(chat_id=target_cid, name=clean_title)
+                tid = int(topic.message_thread_id)
+            except (Forbidden, BadRequest) as e:
+                msg = str(e)
+                use_topic = False
+                fallback_reason = f"topic_create_failed: {msg[:180]}"
+                logger.warning(
+                    "create_forum_topic failed for chat_id=%s (%s); falling back to headless background task",
+                    target_cid,
+                    msg,
                 )
-        clean_title = (title or "Task").strip()[:120]
-        try:
-            topic = await self._app.bot.create_forum_topic(chat_id=cid, name=clean_title)
-        except (Forbidden, BadRequest) as e:
-            msg = str(e)
-            low = msg.lower()
-            if cid > 0:
-                if any(k in low for k in ("topic", "thread", "forum", "disabled", "not allowed", "method")):
-                    handle = f"@{self._bot_username}" if self._bot_username else "the bot"
-                    raise PermissionError(
-                        f"Private chat topics are disabled or unavailable for {handle}. "
-                        "Enable Threaded Mode / Topics in @BotFather (Bot Settings → Threaded Mode)."
-                    ) from e
-                raise ValueError(f"Failed to create private chat topic: {msg}") from e
-            if any(k in low for k in ("not enough rights", "manage topics", "can_manage_topics", "right", "forum", "topic")):
-                raise PermissionError(
-                    "Bot lacks permission to manage forum topics (enable Topics in the supergroup and grant the bot 'can_manage_topics' admin right)."
-                ) from e
-            raise ValueError(f"Failed to create forum topic: {msg}") from e
-        tid = int(topic.message_thread_id)
+                target_cid = requested_cid or self.config.chat_id
+                tid = self._allocate_headless_task_id()
+        else:
+            tid = self._allocate_headless_task_id()
+
         resolved_dir = work_dir or self.config.work_dir
         if not os.path.isdir(resolved_dir):
             resolved_dir = self.config.work_dir
 
         task = _ChatSession(
-            cid,
+            target_cid,
             self.config,
             thread_id=tid,
             title=clean_title,
             work_dir=resolved_dir,
+            has_topic=use_topic,
         )
+        if fallback_reason:
+            task.fallback_reason = fallback_reason
+            task.record_event("FALLBACK", f"background mode ({fallback_reason})")
         if fork_from_main:
-            main_chat = self._chats.get(cid)
+            main_chat = self._chats.get(target_cid)
             if main_chat and main_chat.runner.session_id:
                 task.runner.session_id = main_chat.runner.session_id
                 task.runner.fork_session = True
                 task.record_event("FORK", f"from main session {main_chat.runner.session_id}")
-        self._tasks[(cid, tid)] = task
+        self._tasks[(target_cid, tid)] = task
         self._save_tasks_state()
 
         if prompt and prompt.strip():
             ctx = type("_Ctx", (), {"bot": self._app.bot})()
-            await self._app.bot.send_message(
-                chat_id=cid,
-                message_thread_id=tid,
-                text=f"📌 Задача: {prompt.strip()[:3500]}",
-                disable_web_page_preview=True,
-            )
+            if task.has_topic:
+                await self._app.bot.send_message(
+                    chat_id=target_cid,
+                    message_thread_id=tid,
+                    text=f"📌 Задача: {prompt.strip()[:3500]}",
+                    disable_web_page_preview=True,
+                )
             task.buffer.append(prompt.strip())
             await self._schedule_debounce(ctx, task)
 
@@ -2634,12 +2814,13 @@ class ClaudeTelegramBot:
             raise ValueError("message is empty")
         ctx = type("_Ctx", (), {"bot": self._app.bot})()
         task.record_event("MAIN→TASK", text[:160])
-        await self._app.bot.send_message(
-            chat_id=task.chat_id,
-            message_thread_id=task.thread_id,
-            text=f"📨 От главного чата: {text[:3500]}",
-            disable_web_page_preview=True,
-        )
+        if task.has_topic:
+            await self._app.bot.send_message(
+                chat_id=task.chat_id,
+                message_thread_id=task.thread_id,
+                text=f"📨 От главного чата: {text[:3500]}",
+                disable_web_page_preview=True,
+            )
         task.buffer.append(text)
         await self._schedule_debounce(ctx, task)
         return task.to_status_dict(include_events=True, bot_username=self._bot_username)
@@ -2709,7 +2890,7 @@ class ClaudeTelegramBot:
     ) -> dict:
         if include_events:
             result = task.to_status_dict(include_events=True, bot_username=self._bot_username)
-            if topic_deleted:
+            if topic_deleted or not task.has_topic:
                 result.pop("topic_link", None)
             result["topic_deleted"] = topic_deleted
             if already_closed:
@@ -2719,6 +2900,7 @@ class ClaudeTelegramBot:
         result = {
             "chat_id": task.chat_id,
             "thread_id": task.thread_id,
+            "has_topic": task.has_topic,
             "title": task.title or (f"Task {task.thread_id}" if task.thread_id else "Main"),
             "status": task.status,
             "topic_deleted": topic_deleted,
@@ -2727,7 +2909,7 @@ class ClaudeTelegramBot:
         }
         if already_closed:
             result["already_closed"] = True
-        if not topic_deleted:
+        if task.has_topic and not topic_deleted:
             link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
             if link:
                 result["topic_link"] = link
@@ -2749,6 +2931,7 @@ class ClaudeTelegramBot:
             if (
                 delete is True
                 and not deleted
+                and task.has_topic
                 and self._app
                 and task.thread_id
                 and hasattr(self._app.bot, "delete_forum_topic")
@@ -2775,7 +2958,7 @@ class ClaudeTelegramBot:
 
         should_delete = (task.chat_id > 0) if delete is None else bool(delete)
         deleted = False
-        if self._app and task.thread_id:
+        if task.has_topic and self._app and task.thread_id:
             if should_delete and hasattr(self._app.bot, "delete_forum_topic"):
                 try:
                     await self._app.bot.delete_forum_topic(
@@ -2870,7 +3053,7 @@ class ClaudeTelegramBot:
             return
         tasks = self.list_tasks_data(include_closed=False)
         if not tasks:
-            await update.message.reply_text("Нет активных задач (топиков).")
+            await update.message.reply_text("Нет активных задач.")
             return
         lines = ["📋 Активные задачи:"]
         for t in tasks:
@@ -2878,7 +3061,8 @@ class ClaudeTelegramBot:
             icon = _TASK_STATUS_ICONS.get(st, "⚪")
             detail = t.get("status_note") if st == "needs_input" and t.get("status_note") else t.get("current_activity")
             act = f" — {detail[:60]}" if detail else ""
-            lines.append(f"{icon} [{t['thread_id']}] {t['title']}{act}")
+            label_id = str(t["thread_id"]) if t.get("has_topic", True) else f"bg #{t['thread_id']}"
+            lines.append(f"{icon} [{label_id}] {t['title']}{act}")
         await update.message.reply_text("\n".join(lines))
 
     # --- Trigger server ---

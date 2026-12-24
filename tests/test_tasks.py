@@ -52,6 +52,7 @@ class TestNormalizeAndRouting:
         assert str(main_sg.runner.session_state_path).endswith("-1005641124418.json")
         assert str(task_77.runner.session_state_path).endswith("-1005641124418_77.json")
         assert task_77.runner.env_overrides["TELEGRAM_THREAD_ID"] == "77"
+        assert task_77.runner.env_overrides["CLAUDE_TG_TASK_ID"] == "77"
         assert task_77.runner.env_overrides["CLAUDE_TG_IS_TASK"] == "1"
 
     def test_chat_for_update_routes_topic(self, tmp_path):
@@ -203,15 +204,139 @@ class TestTaskLifecycle:
         assert main_chat.buffer == []
         bot._schedule_debounce.assert_not_awaited()
 
-        # Huge reply gets truncated cleanly at ~8000 chars
+        # Huge reply gets truncated at 24000 chars and full text is persisted
         await bot.create_task("Big report", "Analyze everything")
         task = bot._find_task(77)
-        task.last_reply = "x" * 10000
+        full_text = "x" * 30000
+        task.last_reply = full_text
         bot._schedule_debounce.reset_mock()
         await bot._notify_main_chat_task_done(SimpleNamespace(bot=bot._app.bot), task)
         assert len(main_chat.buffer) == 1
-        assert "truncated, total 10000 chars" in main_chat.buffer[0]
+        assert "truncated, total 30000 chars; full report: " in main_chat.buffer[0]
         assert bot._schedule_debounce.call_args.args[1] is main_chat
+
+    @pytest.mark.asyncio
+    async def test_task_event_15k_report_not_truncated_and_no_file_created(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._chats[-1005641124418]
+
+        await bot.create_task("Medium report", "Summarize")
+        task = bot._find_task(77)
+        report_15k = "A" * 15000
+        task.last_reply = report_15k
+        await bot._notify_main_chat_task_done(SimpleNamespace(bot=bot._app.bot), task)
+
+        assert len(main_chat.buffer) == 1
+        assert "truncated" not in main_chat.buffer[0]
+        assert report_15k in main_chat.buffer[0]
+        reports_dir = tmp_path / "data" / "task_reports"
+        assert not reports_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_task_event_over_24k_truncates_and_saves_full_report(self, tmp_path):
+        import re
+
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._chats[-1005641124418]
+
+        await bot.create_task("Long report", "Deep audit")
+        task = bot._find_task(77)
+        full_report = ("HEAD-" + "B" * 26000) + "-TAIL_MARKER"
+        task.last_reply = full_report
+        await bot._notify_main_chat_task_done(SimpleNamespace(bot=bot._app.bot), task)
+
+        assert len(main_chat.buffer) == 1
+        event = main_chat.buffer[0]
+        assert f"truncated, total {len(full_report)} chars; full report: " in event
+        assert "-TAIL_MARKER" not in event
+        m = re.search(r"full report: ([^\]]+)\]", event)
+        assert m is not None
+        report_path = m.group(1)
+        assert report_path.startswith(str(tmp_path / "data" / "task_reports" / "task_77_"))
+        assert report_path.endswith(".md")
+        assert open(report_path, encoding="utf-8").read() == full_report
+
+    @pytest.mark.asyncio
+    async def test_task_event_reserves_budget_for_last_reply(self, tmp_path):
+        import re
+
+        bot = _make_bot(tmp_path)
+        await bot.create_task("Split report", "Audit")
+        task = bot._find_task(77)
+        huge_summary = "S" * 25000 + "-END_SUMMARY"
+        huge_reply = "R" * 10000 + "-END_REPLY"
+        task.last_reply = huge_reply
+
+        event = bot._format_task_event_trigger(task, "done", huge_summary)
+        assert f"truncated, total {len(huge_summary)} chars; full report: " in event
+        assert f"truncated, total {len(huge_reply)} chars; full report: " in event
+        assert "R" * 6000 in event
+        paths = re.findall(r"full report: ([^\]]+)\]", event)
+        assert len(paths) == 2
+        assert open(paths[0], encoding="utf-8").read() == huge_summary
+        assert open(paths[1], encoding="utf-8").read() == huge_reply
+
+    @pytest.mark.asyncio
+    async def test_task_event_prunes_old_reports_to_50(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        reports_dir = tmp_path / "data" / "task_reports"
+        reports_dir.mkdir(parents=True)
+        for i in range(55):
+            p = reports_dir / f"task_1_20260101_0000{i:02d}_000000000.md"
+            p.write_text(f"old {i}", encoding="utf-8")
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+        saved = bot._save_task_report(77, "newest report")
+        assert saved is not None
+        assert saved.exists()
+        remaining = sorted(p.name for p in reports_dir.glob("task_*.md"))
+        assert len(remaining) == 50
+        assert saved.name in remaining
+        assert "task_1_20260101_000000_000000000.md" not in remaining
+        assert "task_1_20260101_000005_000000000.md" not in remaining
+        assert "task_1_20260101_000006_000000000.md" in remaining
+
+    @pytest.mark.asyncio
+    async def test_task_event_write_error_falls_back_gracefully(self, tmp_path):
+        from pathlib import Path
+
+        bot = _make_bot(tmp_path)
+        await bot.create_task("Write fail", "Check fallback")
+        task = bot._find_task(77)
+        task.last_reply = "Z" * 25000
+
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            event = bot._format_task_event_trigger(task, "done", task.last_reply)
+
+        assert "truncated, total 25000 chars]" in event
+        assert "full report:" not in event
+
+    def test_task_event_max_chars_env_override(self, tmp_path):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_TG_TASK_EVENT_MAX_CHARS", None)
+            assert Config().task_event_max_chars == 24000
+
+        with patch.dict(os.environ, {"CLAUDE_TG_TASK_EVENT_MAX_CHARS": "12345"}, clear=False):
+            assert Config().task_event_max_chars == 12345
+
+        with patch.dict(os.environ, {"CLAUDE_TG_TASK_EVENT_MAX_CHARS": "0"}, clear=False):
+            assert Config().task_event_max_chars == 24000
+
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:abc",
+            "TELEGRAM_CHAT_ID": "964804554",
+            "TELEGRAM_ALLOWED_CHAT_IDS": "-1005641124418",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+            "CLAUDE_TG_TASK_EVENT_MAX_CHARS": "100",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            bot = ClaudeTelegramBot(Config())
+        task = bot._get_chat(-1005641124418, thread_id=77)
+        task.last_reply = "Q" * 150
+        event = bot._format_task_event_trigger(task, "done", task.last_reply)
+        assert "truncated, total 150 chars; full report: " in event
 
     @pytest.mark.asyncio
     async def test_stream_sends_message_thread_id_and_disables_drafts_in_group(self):
@@ -360,15 +485,23 @@ class TestConfigAndOutOfBoxFixes:
         assert task.status == "working"
 
     @pytest.mark.asyncio
-    async def test_create_task_permission_error_on_missing_rights(self, tmp_path):
+    async def test_create_task_falls_back_to_background_on_missing_rights(self, tmp_path):
         from telegram.error import BadRequest
 
         bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
         bot._app.bot.create_forum_topic = AsyncMock(
             side_effect=BadRequest("Not enough rights to manage topics")
         )
-        with pytest.raises(PermissionError, match="can_manage_topics"):
-            await bot.create_task("No rights", "Should fail cleanly")
+        created = await bot.create_task("No rights", "Should fall back cleanly")
+        assert created["has_topic"] is False
+        assert created["chat_id"] == bot.config.chat_id
+        assert created["thread_id"] > 1
+        assert "topic_link" not in created
+        assert "Not enough rights to manage topics" in created["fallback_reason"]
+        assert any("FALLBACK" in ev for ev in created["recent_events"])
+        bot._app.bot.send_message.assert_not_awaited()
+        bot._schedule_debounce.assert_awaited_once()
 
 
 class TestForkFromMain:
@@ -583,8 +716,9 @@ class TestPrivateChatTopics:
         assert created["topic_link"] == "https://t.me/c/5641124418/77"
 
     @pytest.mark.asyncio
-    async def test_private_chat_without_topics_or_supergroup_raises_helpful_error(self, tmp_path):
+    async def test_private_chat_without_topics_or_supergroup_creates_background_task(self, tmp_path):
         bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._schedule_debounce = AsyncMock()
         bot._app.bot.get_me = AsyncMock(
             return_value=SimpleNamespace(
                 username="my_bot",
@@ -593,8 +727,16 @@ class TestPrivateChatTopics:
             )
         )
 
-        with pytest.raises(PermissionError, match="BotFather"):
-            await bot.create_task("Cannot create")
+        created = await bot.create_task("BG task", "Analyze repo")
+        assert created["chat_id"] == 964804554
+        assert created["has_topic"] is False
+        assert created["thread_id"] > 1
+        assert str(created["thread_id"]).isdigit()
+        assert "topic_link" not in created
+        assert created["fallback_reason"] == "topics_unavailable"
+        bot._app.bot.create_forum_topic.assert_not_awaited()
+        bot._app.bot.send_message.assert_not_awaited()
+        bot._schedule_debounce.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_private_chat_topic_message_routing_uses_is_topic_message(self, tmp_path):
@@ -694,6 +836,7 @@ class TestCloseTaskCleanupAndContracts:
         assert closed == {
             "chat_id": -1005641124418,
             "thread_id": 77,
+            "has_topic": True,
             "title": "Active task",
             "status": "closed",
             "topic_deleted": False,
@@ -928,5 +1071,274 @@ class TestCloseTaskCleanupAndContracts:
         finally:
             server.close()
             await server.wait_closed()
+
+
+class TestHeadlessBackgroundTasks:
+    def _make_dm_bot(self, tmp_path, *, has_topics: bool = False):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="bg_bot",
+                has_topics_enabled=has_topics,
+                allows_users_to_create_topics=has_topics,
+            )
+        )
+        bot._app.bot.edit_message_text = AsyncMock()
+        bot._app.bot.edit_message_reply_markup = AsyncMock()
+        return bot
+
+    @pytest.mark.asyncio
+    async def test_headless_full_lifecycle_env_prompt_and_roundtrip(self, tmp_path):
+        import json
+
+        bot = self._make_dm_bot(tmp_path, has_topics=False)
+        main_chat = bot._get_chat(964804554)
+        main_chat.runner.session_id = "main-sid-dm"
+
+        t1 = await bot.create_task("First BG", "Check A", fork_from_main=True)
+        t2 = await bot.create_task("Second BG", "Check B")
+
+        tid1, tid2 = t1["thread_id"], t2["thread_id"]
+        assert tid1 != tid2
+        assert tid1 > 1 and tid2 > 1
+        assert t1["has_topic"] is False
+        assert t2["has_topic"] is False
+        assert "topic_link" not in t1
+        assert "topic_link" not in t2
+        bot._app.bot.create_forum_topic.assert_not_awaited()
+        bot._app.bot.send_message.assert_not_awaited()
+
+        task1 = bot._find_task(tid1, chat_id=964804554)
+        assert task1 is not None
+        assert task1.has_topic is False
+        assert task1.is_task is True
+        assert "TELEGRAM_THREAD_ID" not in task1.runner.env_overrides
+        assert task1.runner.env_overrides["CLAUDE_TG_IS_TASK"] == "1"
+        assert task1.runner.env_overrides["CLAUDE_TG_TASK_ID"] == str(tid1)
+        assert task1.runner.session_id == "main-sid-dm"
+        assert task1.runner.fork_session is True
+
+        opts = await task1.runner._build_options()
+        assert "headless background Task" in opts.system_prompt["append"]
+        assert f"task_id={tid1}" in opts.system_prompt["append"]
+        assert "set_task_status" in opts.system_prompt["append"]
+
+        # Follow-up send_to_task does not emit to main chat
+        await bot.send_to_task(tid1, "Also check C")
+        assert "Also check C" in task1.buffer
+        bot._app.bot.send_message.assert_not_awaited()
+
+        # list_tasks_data and cmd_tasks clearly mark background tasks
+        listed = bot.list_tasks_data(include_closed=False)
+        assert len(listed) == 2
+        assert all(item["has_topic"] is False for item in listed)
+        assert all("topic_link" not in item for item in listed)
+
+        upd = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=964804554),
+            effective_message=SimpleNamespace(message_thread_id=None, is_topic_message=False),
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        )
+        await bot.cmd_tasks(upd, SimpleNamespace())
+        rendered = upd.message.reply_text.call_args.args[0]
+        assert f"[bg #{tid1}] First BG" in rendered
+        assert f"[bg #{tid2}] Second BG" in rendered
+
+        # tasks.json round-trip preserves has_topic=False and fallback_reason
+        bot2 = self._make_dm_bot(tmp_path, has_topics=False)
+        restored = bot2._find_task(tid1, chat_id=964804554)
+        assert restored is not None
+        assert restored.has_topic is False
+        assert restored.fallback_reason == "topics_unavailable"
+        assert "TELEGRAM_THREAD_ID" not in restored.runner.env_overrides
+        assert restored.runner.env_overrides["CLAUDE_TG_TASK_ID"] == str(tid1)
+
+        # Legacy tasks.json entry without has_topic defaults to True
+        raw_tasks = json.loads(bot._tasks_state_path.read_text(encoding="utf-8"))
+        raw_tasks.append(
+            {
+                "chat_id": 964804554,
+                "thread_id": 55,
+                "title": "Legacy topic",
+                "status": "idle",
+                "last_activity": 1.0,
+            }
+        )
+        bot._tasks_state_path.write_text(json.dumps(raw_tasks), encoding="utf-8")
+        bot3 = self._make_dm_bot(tmp_path, has_topics=True)
+        legacy = bot3._find_task(55, chat_id=964804554)
+        assert legacy is not None
+        assert legacy.has_topic is True
+        assert legacy.runner.env_overrides["TELEGRAM_THREAD_ID"] == "55"
+
+        # Close headless task: slim, no topic_link, no TG topic API calls (even with delete=True)
+        task1.runner.stop = AsyncMock()
+        closed = await bot.close_task(tid1, chat_id=964804554, delete=True)
+        assert closed["status"] == "closed"
+        assert closed["has_topic"] is False
+        assert closed["topic_deleted"] is False
+        assert "topic_link" not in closed
+        assert "recent_events" not in closed
+        task1.runner.stop.assert_awaited_once()
+        bot._app.bot.delete_forum_topic.assert_not_awaited()
+        bot._app.bot.close_forum_topic.assert_not_awaited()
+        bot._app.bot.edit_forum_topic.assert_not_awaited()
+
+        closed_full = await bot.close_task(tid1, chat_id=964804554, include_events=True)
+        assert closed_full["already_closed"] is True
+        assert closed_full["has_topic"] is False
+        assert closed_full["topic_deleted"] is False
+        assert "topic_link" not in closed_full
+        assert "recent_events" in closed_full
+
+    @pytest.mark.asyncio
+    async def test_headless_fallback_on_forbidden_from_supergroup_without_manage_topics(self, tmp_path):
+        from telegram.error import Forbidden
+
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="-1005641124418")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(username="bg_bot", has_topics_enabled=False)
+        )
+        bot._app.bot.create_forum_topic = AsyncMock(
+            side_effect=Forbidden("Forbidden: bot lacks can_manage_topics")
+        )
+
+        created = await bot.create_task("Group fallback", "Run audit", chat_id=-1005641124418)
+        assert created["has_topic"] is False
+        assert created["chat_id"] == -1005641124418
+        assert created["thread_id"] > 1
+        assert "topic_link" not in created
+        assert "can_manage_topics" in created["fallback_reason"]
+        bot._app.bot.send_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_headless_process_buffer_is_silent_updates_state_and_wakes_main(self, tmp_path):
+        from claude_tg.bot import _HeadlessStream
+        from claude_tg.runner import EventType, RunnerEvent
+
+        bot = self._make_dm_bot(tmp_path, has_topics=False)
+        created = await bot.create_task("Silent worker", "Inspect files")
+        tid = created["thread_id"]
+        task = bot._find_task(tid, chat_id=964804554)
+        main_chat = bot._get_chat(964804554)
+        assert task is not None
+
+        async def _fake_run(prompt):
+            yield RunnerEvent(
+                type=EventType.TOOL_USE,
+                tool_name="Agent",
+                tool_input={"description": "scan repo", "subagent_type": "Explore"},
+                tool_id="ag1",
+            )
+            yield RunnerEvent(
+                type=EventType.TOOL_RESULT,
+                tool_id="ag1",
+                text="found 3 files",
+            )
+            yield RunnerEvent(
+                type=EventType.TOOL_USE,
+                tool_name="Bash",
+                tool_input={"command": "pytest -q"},
+                tool_id="t1",
+            )
+            yield RunnerEvent(
+                type=EventType.TOOL_RESULT,
+                tool_id="t1",
+                text="10 passed",
+            )
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="All checks ")
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="passed!")
+            yield RunnerEvent(
+                type=EventType.RESULT,
+                text="All checks passed!",
+                cost_usd=0.042,
+                duration_ms=2500,
+                num_turns=2,
+            )
+
+        task.runner.run = _fake_run
+        task.runner.has_pending_events = lambda: False
+        ctx = SimpleNamespace(bot=bot._app.bot)
+
+        with patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls, \
+             patch("claude_tg.bot.TelegramStream") as mock_tg_stream_cls:
+            await bot._process_buffer(ctx, task)
+
+        # No Telegram messages, no TelegramStream, no SubagentStreamer spawned
+        bot._app.bot.send_message.assert_not_awaited()
+        mock_tg_stream_cls.assert_not_called()
+        mock_subagent_cls.assert_not_called()
+        assert isinstance(bot._new_stream(ctx, chat_id=964804554, thread_id=tid), _HeadlessStream)
+
+        # Task state updated normally
+        assert task.status == "done"
+        assert task.last_reply == "All checks passed!"
+        assert task.session_cost == pytest.approx(0.042)
+        assert task.current_activity == ""
+        assert any("SUBAGENT" in ev for ev in task.recent_events)
+        assert any("Bash" in ev for ev in task.recent_events)
+        assert any("DONE" in ev for ev in task.recent_events)
+
+        # Main chat awakened with background task event and no topic link
+        assert len(main_chat.buffer) == 1
+        trig = main_chat.buffer[0]
+        assert f'[TASK EVENT] Task #{tid} "Silent worker" (background) status=done' in trig
+        assert "All checks passed!" in trig
+        assert "https://t.me/" not in trig
+        assert bot._schedule_debounce.call_args.args[1] is main_chat
+
+    @pytest.mark.asyncio
+    async def test_headless_process_buffer_error_does_not_spam_main_chat(self, tmp_path):
+        bot = self._make_dm_bot(tmp_path, has_topics=False)
+        created = await bot.create_task("Crashing worker", "Boom")
+        task = bot._find_task(created["thread_id"], chat_id=964804554)
+        assert task is not None
+
+        async def _boom(prompt):
+            raise RuntimeError("boom failure")
+            yield  # pragma: no cover
+
+        task.runner.run = _boom
+        task.runner.has_pending_events = lambda: False
+        await bot._process_buffer(SimpleNamespace(bot=bot._app.bot), task)
+
+        bot._app.bot.send_message.assert_not_awaited()
+        assert any("boom failure" in ev for ev in task.recent_events)
+
+    @pytest.mark.asyncio
+    async def test_headless_restart_resume_skips_tg_edit_and_resumes(self, tmp_path):
+        import json
+
+        bot = self._make_dm_bot(tmp_path, has_topics=False)
+        created = await bot.create_task("Resumable BG", "Long job")
+        tid = created["thread_id"]
+        task = bot._find_task(tid, chat_id=964804554)
+        assert task is not None
+        task.runner.session_id = "bg-sid-1"
+        task.runner.is_processing = True
+        task.stream = bot._new_stream(SimpleNamespace(bot=bot._app.bot), chat_id=964804554, thread_id=tid)
+
+        saved = await bot._save_and_mark_restarting_sessions(bot=bot._app.bot, edit_messages=True)
+        assert len(saved) == 1
+        assert saved[0]["thread_id"] == tid
+        assert saved[0]["stream_message_id"] is None
+        bot._app.bot.edit_message_text.assert_not_awaited()
+        bot._app.bot.edit_message_reply_markup.assert_not_awaited()
+
+        # New bot instance restores headless task and schedules auto-resume without editing any TG message
+        bot2 = self._make_dm_bot(tmp_path, has_topics=False)
+        restored = bot2._find_task(tid, chat_id=964804554)
+        assert restored is not None
+        assert restored.has_topic is False
+        restored.runner.session_id = "bg-sid-1"
+        with patch("claude_tg.bot._RESTART_RESUME_DELAY_SECONDS", 0):
+            resumed_keys = await bot2._handle_restart_resume_on_init(SimpleNamespace(bot=bot2._app.bot))
+            assert (964804554, tid) in resumed_keys
+            await bot2._restart_resume_task
+        assert any("[RESTART RESUME]" in msg for msg in restored.buffer)
+        bot2._app.bot.edit_message_text.assert_not_awaited()
+        bot2._app.bot.edit_message_reply_markup.assert_not_awaited()
 
 

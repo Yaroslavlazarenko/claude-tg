@@ -3,6 +3,9 @@ import os
 import sys
 
 
+DEFAULT_TASK_EVENT_MAX_CHARS = 24000
+
+
 def _parse_chat_ids(*raw_values: str) -> list[int]:
     """Parse comma/whitespace-separated Telegram chat IDs, preserving order."""
     ids: list[int] = []
@@ -59,6 +62,13 @@ class Config:
         raw_tool_mode = (os.environ.get("CLAUDE_TG_TOOL_MODE") or "").strip().lower()
         self.tool_mode: str = (
             raw_tool_mode if raw_tool_mode in ("compact", "full", "off") else "compact"
+        )
+        raw_task_event_max = (os.environ.get("CLAUDE_TG_TASK_EVENT_MAX_CHARS") or "").strip()
+        parsed_task_event_max = (
+            int(raw_task_event_max) if raw_task_event_max else DEFAULT_TASK_EVENT_MAX_CHARS
+        )
+        self.task_event_max_chars: int = (
+            parsed_task_event_max if parsed_task_event_max > 0 else DEFAULT_TASK_EVENT_MAX_CHARS
         )
 
     def is_chat_allowed(self, chat_id: int | None) -> bool:

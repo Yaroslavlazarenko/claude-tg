@@ -231,3 +231,44 @@ class TestThreadIdAndChatIdPropagation:
                 "/tasks",
                 {"title": "DM task", "prompt": "Do work", "chat_id": 964804554},
             )
+
+    def test_set_task_status_uses_claude_tg_task_id_without_thread_id(self):
+        from claude_tg.mcp_server import set_task_status
+
+        env = {
+            "TELEGRAM_CHAT_ID": "964804554",
+            "CLAUDE_TG_IS_TASK": "1",
+            "CLAUDE_TG_TASK_ID": "900000001",
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch("claude_tg.mcp_server._task_api_request_sync", return_value="{}") as req:
+            asyncio.run(set_task_status("needs_input", "Which option?"))
+            assert req.call_args.args == (
+                "POST",
+                "/tasks/900000001/status",
+                {"status": "needs_input", "summary": "Which option?", "chat_id": 964804554},
+            )
+
+    def test_send_telegram_message_omits_thread_id_for_headless_task(self, tmp_path):
+        from claude_tg.mcp_server import send_telegram_message
+
+        mock_bot = MagicMock()
+        mock_bot.do_api_request = AsyncMock(side_effect=Exception("no rich"))
+        mock_bot.send_message = AsyncMock()
+        mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
+        mock_bot.__aexit__ = AsyncMock(return_value=False)
+
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "964804554",
+            "CLAUDE_TG_IS_TASK": "1",
+            "CLAUDE_TG_TASK_ID": "900000001",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch("telegram.Bot", return_value=mock_bot):
+            res = asyncio.run(send_telegram_message("hello"))
+
+        assert "Message sent" in res
+        assert "message_thread_id" not in mock_bot.send_message.call_args.kwargs
+        assert "message_thread_id" not in mock_bot.do_api_request.call_args.kwargs["api_kwargs"]
