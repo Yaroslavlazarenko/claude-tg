@@ -6,9 +6,9 @@ import logging
 import os
 from pathlib import Path
 
+# The bot itself is imported in main(): a broken SDK must not keep the update guard from running
 from .config import Config
-from .bot import ClaudeTelegramBot
-from .conversation_log import ConversationLog
+from .update_guard import UpdateGuard
 
 
 def main():
@@ -54,6 +54,15 @@ def main():
             file=sys.stderr,
         )
         sys.exit(1)
+
+    guard = UpdateGuard(config.work_dir)
+    guard.on_start()
+    try:
+        from .bot import ClaudeTelegramBot
+        from .conversation_log import ConversationLog
+    except Exception as e:
+        guard.on_import_error(e)
+        raise
 
     _ensure_mcp(config.work_dir)
     _ensure_skill(config.work_dir)
