@@ -334,7 +334,7 @@ class TestRunnerMcpFingerprint:
             patch.object(runner, "_message_reader", side_effect=fake_reader),
         ):
             await runner._spawn_process()
-            await runner._cleanup_reader()
+            await runner._reader_task
 
         mock_fp.assert_called_once()
         fake_client.connect.assert_awaited_once()

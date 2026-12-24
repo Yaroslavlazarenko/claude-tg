@@ -15,6 +15,9 @@ from claude_tg.header_proxy import HeaderCaptureProxy, _NoSignalsServer
 from claude_tg.runner import ClaudeRunner, EventType, RunnerEvent
 
 
+MAIN_REQUEST = b'{"model":"gemini-smartest","tools":[{"name":"Bash"}]}'
+
+
 class _FakeUpstream:
     """Minimal ASGI upstream server returning configurable status, headers, and body."""
 
@@ -114,29 +117,25 @@ async def test_proxy_captures_routed_model_and_streams():
             r1 = await client.post(
                 f"{proxy_url}/v1/messages?beta=true",
                 headers={"x-api-key": "sk-test"},
-                content=b'{"model":"gemini-smartest"}',
+                content=MAIN_REQUEST,
             )
             assert r1.status_code == 200
             assert r1.content == b"data: 1\n\ndata: 2\n\n"
             assert r1.headers.get("x-routed-model") == "gemini-4-hydrogen"
-            assert proxy.last_routed_model == "gemini-4-hydrogen"
-
-            r2 = await client.post(f"{proxy_url}/v1/messages", content=b"{}")
+            r2 = await client.post(f"{proxy_url}/v1/messages", content=MAIN_REQUEST)
             assert r2.status_code == 503
-            # Failed response must not overwrite last successful model
-            assert proxy.last_routed_model == "gemini-4-hydrogen"
 
-            r3 = await client.post(f"{proxy_url}/v1/messages", content=b"{}")
+            r3 = await client.post(f"{proxy_url}/v1/messages", content=MAIN_REQUEST)
             assert r3.status_code == 200
-            assert proxy.last_routed_model == "gemini-4-hydrogen-high"
 
         assert upstream.requests[0]["path"] == "/v1/messages"
         assert upstream.requests[0]["query"] == "beta=true"
         assert upstream.requests[0]["headers"]["x-api-key"] == "sk-test"
-        assert upstream.requests[0]["body"] == b'{"model":"gemini-smartest"}'
+        assert upstream.requests[0]["body"] == MAIN_REQUEST
 
-        assert proxy.consume_last_routed_model() == "gemini-4-hydrogen-high"
-        assert proxy.consume_last_routed_model() is None
+        # The failed response does not count
+        assert proxy.take_models() == "gemini-4-hydrogen ×1 → gemini-4-hydrogen-high ×1"
+        assert proxy.take_models() == ""
     finally:
         await proxy.stop()
         await upstream.stop()
@@ -154,9 +153,9 @@ async def test_proxy_ignores_unknown_and_returns_502_on_unreachable():
             (200, {"content-type": "application/json", "x-routed-model": "unknown"}, [b"{}"]),
         ]
         async with httpx.AsyncClient(trust_env=False) as client:
-            r1 = await client.post(f"{proxy_url}/v1/messages", content=b"{}")
+            r1 = await client.post(f"{proxy_url}/v1/messages", content=MAIN_REQUEST)
             assert r1.status_code == 200
-            assert proxy.last_routed_model is None
+            assert proxy.take_models() == ""
 
         await upstream.stop()
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -173,7 +172,7 @@ async def test_message_reader_attaches_routed_model_to_result():
 
     runner = ClaudeRunner("/tmp")
     proxy = HeaderCaptureProxy("http://127.0.0.1:8400")
-    proxy.last_routed_model = "gemini-4-hydrogen-high"
+    proxy._models = {"gemini-4-hydrogen-high": 11}
     runner._header_proxy = proxy
 
     async def fake_receive():
@@ -195,7 +194,7 @@ async def test_message_reader_attaches_routed_model_to_result():
     event = runner._event_queue.get_nowait()
     assert event.type == EventType.RESULT
     assert event.model == "gemini-4-hydrogen-high"
-    assert proxy.last_routed_model is None
+    assert proxy.take_models() == ""
 
 
 @pytest.mark.asyncio
@@ -246,4 +245,4 @@ async def test_bot_stream_turn_includes_model_in_footer(tmp_path):
 
     ok2 = await bot._stream_turn(events_without_model(), stream2)
     assert ok2 is True
-    stream2.finalize.assert_awaited_once_with(footer="⏱ 5s · 1 turns")
+    stream2.finalize.assert_awaited_once_with(footer="⏱ 5s")
