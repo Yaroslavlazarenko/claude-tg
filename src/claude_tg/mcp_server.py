@@ -398,6 +398,23 @@ async def message_task(thread_id: int, message: str) -> str:
 
 
 @mcp.tool()
+async def set_task_status(status: str, summary: str = "", thread_id: int = 0) -> str:
+    """Update a Task's status ('working', 'needs_input', or 'done') and notify the main chat when waiting for input or done.
+
+    Inside a Task topic, thread_id defaults to TELEGRAM_THREAD_ID automatically.
+    """
+    tid = int(thread_id) if thread_id else int(os.environ.get("TELEGRAM_THREAD_ID", "0") or "0")
+    if tid <= 1:
+        return json.dumps({"error": "thread_id is required when called outside a Task topic"}, ensure_ascii=False)
+    return await asyncio.to_thread(
+        _task_api_request_sync,
+        "POST",
+        f"/tasks/{tid}/status",
+        {"status": status, "summary": summary},
+    )
+
+
+@mcp.tool()
 async def close_task(thread_id: int) -> str:
     """Stop a Task's Claude Code session and close/archive its Telegram forum topic."""
     return await asyncio.to_thread(_task_api_request_sync, "POST", f"/tasks/{int(thread_id)}/close", {})

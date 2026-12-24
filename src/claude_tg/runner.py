@@ -534,10 +534,31 @@ class ClaudeRunner:
             except Exception as e:
                 logger.warning("HeaderCaptureProxy failed to start, using direct URL: %s", e)
 
+        is_task = self.env_overrides.get("CLAUDE_TG_IS_TASK") == "1"
+        if is_task:
+            duet_prompt = (
+                "You are running inside a dedicated Telegram Forum Topic Task "
+                f"(thread_id={self.env_overrides.get('TELEGRAM_THREAD_ID', '')}). "
+                "Work autonomously and finish as much independent work as possible before asking the user. "
+                "If blocked on a decision or approval (without ask_user_with_buttons), call "
+                "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
+                "When you finish your final reply, the bot automatically marks this task `done` and notifies the main chat."
+            )
+        else:
+            duet_prompt = (
+                "You are the main Telegram thread (Claude Duet-style). "
+                "Answer quick questions, lookups, and small edits inline here. "
+                "When the user sends a list of several independent items or a larger multi-step background job, "
+                "answer the quick items inline and immediately start separate parallel Tasks via `create_task` "
+                "for the larger independent pieces so this main chat stays responsive. "
+                "Track tasks with `list_tasks` / `get_task_status`, send follow-ups with `message_task`, "
+                "and close completed ones with `close_task`."
+            )
+
         return ClaudeAgentOptions(
             cwd=self.work_dir,
             # Keep the default Claude Code system prompt & user/project/local settings.
-            system_prompt={"type": "preset", "preset": "claude_code"},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": duet_prompt},
             setting_sources=["user", "project", "local"],
             permission_mode="bypassPermissions",
             include_partial_messages=True,

@@ -201,6 +201,33 @@ def normalize_thread_id(thread_id: int | None) -> int | None:
     return None if tid <= 1 else tid
 
 
+_TASK_STATUS_ICONS = {
+    "working": "🔄",
+    "running": "🔄",
+    "needs_input": "⏳",
+    "done": "✅",
+    "idle": "⚪",
+    "closed": "🗄",
+}
+_VALID_TASK_STATUSES = {"working", "needs_input", "done", "idle", "closed"}
+
+
+def _topic_link(chat_id: int, thread_id: int | None) -> str:
+    """Return a clickable t.me/c/... link for a supergroup forum topic, or empty string."""
+    if not thread_id or not str(chat_id).startswith("-100"):
+        return ""
+    internal_id = str(chat_id)[4:]
+    return f"https://t.me/c/{internal_id}/{thread_id}"
+
+
+def _format_topic_title(status: str, title: str) -> str:
+    clean = (title or "Task").strip()
+    icon = _TASK_STATUS_ICONS.get(status, "")
+    prefix = f"{icon} " if icon and status in ("working", "running", "needs_input", "done") else ""
+    max_body = 128 - len(prefix)
+    return (prefix + clean[:max_body]).strip()
+
+
 class _ChatSession:
     """Per-chat or per-forum-topic Claude Code session, stream, and state."""
 
@@ -217,7 +244,9 @@ class _ChatSession:
         self.thread_id: int | None = normalize_thread_id(thread_id)
         self.title: str = title
         self.work_dir: str = work_dir or config.work_dir
-        self.status: str = "idle"  # idle | running | closed
+        self.status: str = "idle"  # idle | working | needs_input | done | closed
+        self.status_note: str = ""
+        self.last_topic_title: str = ""
         self.current_activity: str = ""
         self.last_prompt: str = ""
         self.last_reply: str = ""
@@ -278,12 +307,19 @@ class _ChatSession:
         self.recent_events.append(f"[{ts}] {kind}: {clean}" if clean else f"[{ts}] {kind}")
 
     def to_status_dict(self, include_events: bool = False) -> dict:
+        if self.status == "needs_input":
+            effective_status = "needs_input"
+        elif self.runner.is_processing:
+            effective_status = "working"
+        else:
+            effective_status = self.status
         data = {
             "chat_id": self.chat_id,
             "thread_id": self.thread_id,
             "title": self.title or (f"Task {self.thread_id}" if self.thread_id else "Main"),
             "work_dir": self.work_dir,
-            "status": "running" if self.runner.is_processing else self.status,
+            "status": effective_status,
+            "status_note": self.status_note[:300],
             "is_processing": self.runner.is_processing,
             "session_id": self.runner.session_id,
             "last_activity": self.last_activity,
@@ -292,6 +328,9 @@ class _ChatSession:
             "last_reply": self.last_reply[:1000],
             "session_cost_usd": round(self.session_cost, 4),
         }
+        link = _topic_link(self.chat_id, self.thread_id)
+        if link:
+            data["topic_link"] = link
         if include_events:
             data["recent_events"] = list(self.recent_events)
         return data
@@ -358,7 +397,11 @@ class ClaudeTelegramBot:
                     title=str(item.get("title") or ""),
                     work_dir=item.get("work_dir") or self.config.work_dir,
                 )
-                session.status = str(item.get("status") or "idle")
+                saved_status = str(item.get("status") or "idle")
+                if saved_status in ("running", "working"):
+                    saved_status = "idle"
+                session.status = saved_status
+                session.status_note = str(item.get("status_note") or "")
                 session.last_prompt = str(item.get("last_prompt") or "")
                 session.last_reply = str(item.get("last_reply") or "")
                 session.last_activity = float(item.get("last_activity") or time.time())
@@ -375,7 +418,8 @@ class ClaudeTelegramBot:
                     "thread_id": t.thread_id,
                     "title": t.title,
                     "work_dir": t.work_dir,
-                    "status": "idle" if t.status == "running" else t.status,
+                    "status": "idle" if t.status in ("running", "working") else t.status,
+                    "status_note": t.status_note[:300],
                     "last_prompt": t.last_prompt[:500],
                     "last_reply": t.last_reply[:1000],
                     "last_activity": t.last_activity,
@@ -1304,6 +1348,17 @@ class ClaudeTelegramBot:
                         recent_sigs.pop(0)
                     line = format_tool_call(event.tool_name, event.tool_input)
                     await stream.push_tool_call(line)
+                    if chat.is_task and "ask_user_with_buttons" in event.tool_name:
+                        q_text = ""
+                        if isinstance(event.tool_input, dict):
+                            q_text = str(event.tool_input.get("question") or "").strip()
+                        await self._set_task_status_internal(
+                            chat,
+                            "needs_input",
+                            q_text[:220] or "Нужен выбор/ответ",
+                            bot=stream.bot,
+                            notify_main=True,
+                        )
                 elif event.type == EventType.TOOL_RESULT:
                     status_tag = "err" if event.is_error else "ok"
                     chat.record_event("RESULT", f"{status_tag} ({len(event.text)} chars): {event.text[:100]}")
@@ -1312,6 +1367,10 @@ class ClaudeTelegramBot:
                         last_tool_name = ""
                         continue
                     if "ask_user_with_buttons" in last_tool_name:
+                        if chat.is_task and chat.status == "needs_input":
+                            await self._set_task_status_internal(
+                                chat, "working", "", bot=stream.bot, notify_main=False
+                            )
                         # User answered via inline button — start fresh message
                         await stream.start_new_message()
                     elif last_tool_name in ("Agent", "Task"):
@@ -1403,9 +1462,12 @@ class ClaudeTelegramBot:
                 text = bus_context + "\n\n" + text
 
         chat.last_prompt = text
-        chat.status = "running"
+        chat.status = "working"
+        chat.status_note = ""
         chat.current_activity = "thinking…"
         chat.record_event("USER", text[:160])
+        if chat.is_task:
+            await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
@@ -1438,12 +1500,13 @@ class ClaudeTelegramBot:
         finally:
             self._write_receipt(ok=got_result, chat=chat)
             chat.runner.is_processing = False
-            if chat.status != "closed":
-                chat.status = "idle"
+            if chat.status not in ("closed", "needs_input"):
+                chat.status = "done" if (chat.is_task and got_result) else "idle"
             chat.current_activity = ""
             if chat.is_task:
+                await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
                 self._save_tasks_state()
-                if got_result and chat.last_reply.strip():
+                if got_result and chat.last_reply.strip() and chat.status == "done":
                     await self._notify_main_chat_task_done(context, chat)
             self._write_turn_state(force=True, chat=chat)
             chat.stream = None
@@ -1635,25 +1698,111 @@ class ClaudeTelegramBot:
                 return cid
         return self.config.chat_id
 
-    async def _notify_main_chat_task_done(self, context, task: _ChatSession) -> None:
-        if not self._app and not getattr(context, "bot", None):
+    async def _sync_topic_title(self, task: _ChatSession, bot=None) -> None:
+        if not task.is_task or not task.thread_id or task.status == "closed":
             return
-        bot = getattr(context, "bot", None) or self._app.bot
-        snippet = (task.last_reply or "").strip().replace("\n", " ")
-        if len(snippet) > 220:
-            snippet = snippet[:217] + "…"
-        label = task.title or f"Task {task.thread_id}"
-        msg = f"✅ [{label}] {snippet}" if snippet else f"✅ [{label}] готово"
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if not tg_bot or not hasattr(tg_bot, "edit_forum_topic"):
+            return
+        desired = _format_topic_title(task.status, task.title)
+        if desired == task.last_topic_title:
+            return
         try:
-            await bot.send_message(
+            await tg_bot.edit_forum_topic(
+                chat_id=task.chat_id,
+                message_thread_id=task.thread_id,
+                name=desired,
+            )
+            task.last_topic_title = desired
+        except Exception as e:
+            logger.debug("edit_forum_topic skipped for %s: %s", task.thread_id, e)
+
+    async def _notify_main_chat_task_status(
+        self,
+        task: _ChatSession,
+        status: str,
+        summary: str = "",
+        *,
+        bot=None,
+        silent: bool = False,
+    ) -> None:
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if not tg_bot:
+            return
+        snippet = (summary or "").strip().replace("\n", " ")
+        if len(snippet) > 260:
+            snippet = snippet[:257] + "…"
+        label = task.title or f"Task {task.thread_id}"
+        link = _topic_link(task.chat_id, task.thread_id)
+        tail = f"\n{link}" if link else ""
+        if status == "needs_input":
+            msg = f"⏳ [{label}] Ждёт ответа: {snippet}{tail}" if snippet else f"⏳ [{label}] Ждёт ответа{tail}"
+        else:
+            msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] готово{tail}"
+        try:
+            await tg_bot.send_message(
                 chat_id=task.chat_id,
                 text=msg,
                 disable_web_page_preview=True,
-                disable_notification=True,
+                disable_notification=silent,
             )
             self.conversation_log.log_direct(msg, chat_id=task.chat_id)
         except Exception as e:
             logger.warning("Failed to notify main chat about task %s: %s", task.thread_id, e)
+
+    async def _notify_main_chat_task_done(self, context, task: _ChatSession) -> None:
+        bot = getattr(context, "bot", None) or (self._app.bot if self._app else None)
+        await self._notify_main_chat_task_status(
+            task,
+            "done",
+            task.status_note or task.last_reply,
+            bot=bot,
+            silent=True,
+        )
+
+    async def _set_task_status_internal(
+        self,
+        task: _ChatSession,
+        status: str,
+        summary: str = "",
+        *,
+        bot=None,
+        notify_main: bool = True,
+    ) -> dict:
+        norm = (status or "").strip().lower()
+        if norm not in _VALID_TASK_STATUSES:
+            raise ValueError(f"Invalid status {status!r}; expected one of {sorted(_VALID_TASK_STATUSES)}")
+        prev = task.status
+        task.status = norm
+        task.status_note = (summary or "").strip()[:300]
+        task.record_event("STATUS", f"{norm}: {task.status_note[:160]}" if task.status_note else norm)
+        self._save_tasks_state()
+        await self._sync_topic_title(task, bot=bot)
+        if notify_main and norm in ("needs_input", "done") and (norm != prev or (summary or "").strip()):
+            await self._notify_main_chat_task_status(
+                task,
+                norm,
+                task.status_note or (task.last_reply if norm == "done" else ""),
+                bot=bot,
+                silent=(norm == "done"),
+            )
+        return task.to_status_dict(include_events=True)
+
+    async def update_task_status(
+        self,
+        thread_id: int,
+        status: str,
+        summary: str = "",
+        *,
+        chat_id: int | None = None,
+        notify_main: bool = True,
+    ) -> dict:
+        task = self._find_task(thread_id, chat_id=chat_id)
+        if task is None:
+            raise KeyError(f"Task {thread_id} not found")
+        if task.status == "closed":
+            raise RuntimeError(f"Task {thread_id} is closed")
+        return await self._set_task_status_internal(task, status, summary, notify_main=notify_main)
 
     async def create_task(
         self,
@@ -1773,8 +1922,10 @@ class ClaudeTelegramBot:
             return
         lines = ["📋 Активные задачи:"]
         for t in tasks:
-            icon = "🟢" if t["is_processing"] else "⚪"
-            act = f" — {t['current_activity'][:60]}" if t["current_activity"] else ""
+            st = t.get("status") or "idle"
+            icon = _TASK_STATUS_ICONS.get(st, "⚪")
+            detail = t.get("status_note") if st == "needs_input" and t.get("status_note") else t.get("current_activity")
+            act = f" — {detail[:60]}" if detail else ""
             lines.append(f"{icon} [{t['thread_id']}] {t['title']}{act}")
         await update.message.reply_text("\n".join(lines))
 
@@ -1851,6 +2002,16 @@ class ClaudeTelegramBot:
                                 tid,
                                 str(payload.get("message") or ""),
                                 chat_id=payload.get("chat_id"),
+                            )
+                            await self._send_http_json(writer, "200 OK", task)
+                            return
+                        if method == "POST" and len(segs) == 3 and segs[2] == "status":
+                            task = await self.update_task_status(
+                                tid,
+                                str(payload.get("status") or ""),
+                                str(payload.get("summary") or ""),
+                                chat_id=payload.get("chat_id"),
+                                notify_main=bool(payload.get("notify_main", True)),
                             )
                             await self._send_http_json(writer, "200 OK", task)
                             return

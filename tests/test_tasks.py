@@ -23,6 +23,7 @@ def _make_bot(tmp_path, *, chat_id: int = 964804554, allowed: str = "-1005641124
     bot._app = SimpleNamespace(
         bot=SimpleNamespace(
             create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=77)),
+            edit_forum_topic=AsyncMock(),
             close_forum_topic=AsyncMock(),
             send_message=AsyncMock(),
         )
@@ -108,6 +109,46 @@ class TestTaskLifecycle:
             chat_id=-1005641124418, message_thread_id=77
         )
         assert bot.list_tasks_data(include_closed=False) == []
+
+    @pytest.mark.asyncio
+    async def test_status_transitions_notify_main_and_rename_topic(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+
+        await bot.create_task("Deploy service", "Prepare release")
+        task = bot._find_task(77)
+        assert task is not None
+
+        # Mark needs_input → notifies General loudly + prefixes topic title + includes topic link
+        res = await bot.update_task_status(77, "needs_input", "Choose staging or prod")
+        assert res["status"] == "needs_input"
+        assert res["status_note"] == "Choose staging or prod"
+        assert res["topic_link"] == "https://t.me/c/5641124418/77"
+        bot._app.bot.edit_forum_topic.assert_awaited_with(
+            chat_id=-1005641124418, message_thread_id=77, name="⏳ Deploy service"
+        )
+        main_call = bot._app.bot.send_message.call_args.kwargs
+        assert main_call["chat_id"] == -1005641124418
+        assert "message_thread_id" not in main_call
+        assert main_call["disable_notification"] is False
+        assert "⏳ [Deploy service] Ждёт ответа: Choose staging or prod" in main_call["text"]
+        assert "https://t.me/c/5641124418/77" in main_call["text"]
+
+        # Persists needs_input across restart
+        bot2 = _make_bot(tmp_path)
+        restored = bot2._find_task(77)
+        assert restored.status == "needs_input"
+        assert restored.status_note == "Choose staging or prod"
+
+        # Mark done → silent General notification + ✅ topic prefix
+        res_done = await bot.update_task_status(77, "done", "Deployed v2")
+        assert res_done["status"] == "done"
+        bot._app.bot.edit_forum_topic.assert_awaited_with(
+            chat_id=-1005641124418, message_thread_id=77, name="✅ Deploy service"
+        )
+        done_call = bot._app.bot.send_message.call_args.kwargs
+        assert done_call["disable_notification"] is True
+        assert "✅ [Deploy service] Deployed v2" in done_call["text"]
 
     @pytest.mark.asyncio
     async def test_stream_sends_message_thread_id_and_disables_drafts_in_group(self):
