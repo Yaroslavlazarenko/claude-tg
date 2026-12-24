@@ -396,7 +396,7 @@ class TestBotReaperWiring:
                 raise RuntimeError("transient error")
             return []
 
-        with patch("claude_tg.bot.reap_stale_or_idle_sessions", side_effect=fake_reap):
+        with patch("claude_tg.bot_maintenance.reap_stale_or_idle_sessions", side_effect=fake_reap):
             task = asyncio.create_task(bot._watch_stale_sessions(interval=0.01))
             await asyncio.wait_for(called.wait(), timeout=1.0)
             await asyncio.sleep(0.03)

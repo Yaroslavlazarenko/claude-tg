@@ -1,6 +1,5 @@
 """Configuration from environment variables."""
 import os
-import sys
 
 
 DEFAULT_TASK_EVENT_MAX_CHARS = 24000

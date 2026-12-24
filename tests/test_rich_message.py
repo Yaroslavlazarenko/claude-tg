@@ -2,7 +2,7 @@
 import pytest
 from telegram import Update
 
-from claude_tg.bot import _RichMessageFilter, _extract_rich_text
+from claude_tg.message_context import _RichMessageFilter, _extract_rich_text
 
 
 def _make_update(msg_extra: dict) -> Update:

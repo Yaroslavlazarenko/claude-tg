@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from claude_tg.bot import ClaudeTelegramBot, normalize_thread_id
+from claude_tg.bot import ClaudeTelegramBot
+from claude_tg.message_context import normalize_thread_id
 from claude_tg.config import Config
 from claude_tg.stream import TelegramStream
 
@@ -740,7 +741,7 @@ class TestPrivateChatTopics:
 
     @pytest.mark.asyncio
     async def test_private_chat_topic_message_routing_uses_is_topic_message(self, tmp_path):
-        from claude_tg.bot import _extract_thread_id
+        from claude_tg.message_context import _extract_thread_id
 
         msg_topic = SimpleNamespace(chat_id=964804554, message_thread_id=42, is_topic_message=True)
         msg_reply = SimpleNamespace(chat_id=964804554, message_thread_id=10, is_topic_message=False)
@@ -988,7 +989,7 @@ class TestCloseTaskCleanupAndContracts:
     @pytest.mark.asyncio
     async def test_close_task_prunes_old_closed_tasks(self, tmp_path):
         import json
-        from claude_tg.bot import _MAX_CLOSED_TASKS
+        from claude_tg.session import _MAX_CLOSED_TASKS
 
         bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
         # Add one active task and more closed tasks than _MAX_CLOSED_TASKS
@@ -1040,7 +1041,7 @@ class TestCloseTaskCleanupAndContracts:
             captured.append(srv)
             return srv
 
-        with patch("claude_tg.bot.asyncio.start_server", side_effect=_capture_start_server):
+        with patch("claude_tg.bot_api.asyncio.start_server", side_effect=_capture_start_server):
             await bot._start_trigger_server(port)
         server = captured[0]
         try:
@@ -1215,7 +1216,7 @@ class TestHeadlessBackgroundTasks:
 
     @pytest.mark.asyncio
     async def test_headless_process_buffer_is_silent_updates_state_and_wakes_main(self, tmp_path):
-        from claude_tg.bot import _HeadlessStream
+        from claude_tg.turn_streams import _HeadlessStream
         from claude_tg.runner import EventType, RunnerEvent
 
         bot = self._make_dm_bot(tmp_path, has_topics=False)
@@ -1262,8 +1263,8 @@ class TestHeadlessBackgroundTasks:
         task.runner.has_pending_events = lambda: False
         ctx = SimpleNamespace(bot=bot._app.bot)
 
-        with patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls, \
-             patch("claude_tg.bot.TelegramStream") as mock_tg_stream_cls:
+        with patch("claude_tg.bot_turns.SubagentStreamer") as mock_subagent_cls, \
+             patch("claude_tg.bot_turns.TelegramStream") as mock_tg_stream_cls:
             await bot._process_buffer(ctx, task)
 
         # No Telegram messages, no TelegramStream, no SubagentStreamer spawned
@@ -1333,7 +1334,7 @@ class TestHeadlessBackgroundTasks:
         assert restored is not None
         assert restored.has_topic is False
         restored.runner.session_id = "bg-sid-1"
-        with patch("claude_tg.bot._RESTART_RESUME_DELAY_SECONDS", 0):
+        with patch("claude_tg.bot_restart._RESTART_RESUME_DELAY_SECONDS", 0):
             resumed_keys = await bot2._handle_restart_resume_on_init(SimpleNamespace(bot=bot2._app.bot))
             assert (964804554, tid) in resumed_keys
             await bot2._restart_resume_task
@@ -1377,8 +1378,8 @@ class TestDeferredTaskDone:
         task.runner.run = _turn1
         task.runner.has_pending_events = lambda: False
 
-        with patch("claude_tg.bot.TelegramStream") as mock_stream_cls, \
-             patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls:
+        with patch("claude_tg.bot_turns.TelegramStream") as mock_stream_cls, \
+             patch("claude_tg.bot_turns.SubagentStreamer") as mock_subagent_cls:
             mock_subagent_cls.return_value = SimpleNamespace(
                 start=AsyncMock(),
                 finish=AsyncMock(),
@@ -1478,8 +1479,8 @@ class TestDeferredTaskDone:
         task.runner.run = _turn_with_snapshot
         task.runner.has_pending_events = lambda: False
 
-        with patch("claude_tg.bot.TelegramStream") as mock_stream_cls, \
-             patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls:
+        with patch("claude_tg.bot_turns.TelegramStream") as mock_stream_cls, \
+             patch("claude_tg.bot_turns.SubagentStreamer") as mock_subagent_cls:
             mock_subagent_cls.return_value = SimpleNamespace(
                 start=AsyncMock(),
                 finish=AsyncMock(),
@@ -1506,7 +1507,7 @@ class TestDeferredTaskDone:
 
         # If no orphan turn ever follows, grace timeout safely finalizes done
         task.deferred_done_since = 1.0
-        with patch("claude_tg.bot.time.monotonic", return_value=100.0):
+        with patch("claude_tg.bot_turns.time.monotonic", return_value=100.0):
             await bot._maybe_finalize_deferred_task_done(task)
         assert task.status == "done"
         assert task.deferred_task_done is False

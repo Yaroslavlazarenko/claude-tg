@@ -8,13 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from claude_tg.bot import (
-    ClaudeTelegramBot,
-    _RESTART_RESUME_MAX_AGE_SECONDS,
-    _RESTART_RESUME_MAX_ATTEMPTS,
-)
+from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
 from claude_tg.runner import EventType, StreamEvent
+from claude_tg.session import _RESTART_RESUME_MAX_AGE_SECONDS, _RESTART_RESUME_MAX_ATTEMPTS
 
 
 def _make_bot(tmp_path, *, chat_id: int = 964804554, allowed: str = "-1005641124418"):
@@ -233,7 +230,7 @@ class TestRestartResumeOnInit:
         bot._restart_resume_path.parent.mkdir(parents=True, exist_ok=True)
         bot._restart_resume_path.write_text(json.dumps(entries), encoding="utf-8")
 
-        with patch("claude_tg.bot._RESTART_RESUME_DELAY_SECONDS", 0):
+        with patch("claude_tg.bot_restart._RESTART_RESUME_DELAY_SECONDS", 0):
             await bot._handle_restart_resume_on_init(bot._app)
             assert not bot._restart_resume_path.exists()
             assert bot._restart_resume_task is not None
@@ -339,7 +336,7 @@ class TestCmdRestart:
         bot2._get_chat(-1005641124418).runner.session_id = "sess-main-123"
         app = bot2.build_app()
         try:
-            with patch("claude_tg.bot._RESTART_RESUME_DELAY_SECONDS", 0):
+            with patch("claude_tg.bot_restart._RESTART_RESUME_DELAY_SECONDS", 0):
                 await app.post_init(bot2._app)
                 if bot2._restart_resume_task:
                     await bot2._restart_resume_task

@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from telegram import Update
 
-from claude_tg.bot import ClaudeTelegramBot, _format_reply_context
+from claude_tg.bot import ClaudeTelegramBot
+from claude_tg.message_context import _format_reply_context
 from claude_tg.config import Config
 
 

@@ -1,6 +1,6 @@
 """Tests for Telegram streaming and message chaining."""
 import pytest
-from claude_tg.stream import MessageChain
+from claude_tg.message_chain import MessageChain
 
 
 class TestMessageChain:

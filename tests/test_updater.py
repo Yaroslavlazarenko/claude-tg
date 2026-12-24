@@ -127,8 +127,8 @@ class TestBotUpdateCycle:
             latest_version="0.2.205",
         )
         with (
-            patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
-            patch("claude_tg.bot.apply_update", new=AsyncMock()) as mock_apply,
+            patch("claude_tg.bot_maintenance.check_for_update", new=AsyncMock(return_value=check)),
+            patch("claude_tg.bot_maintenance.apply_update", new=AsyncMock()) as mock_apply,
         ):
             status = await bot._run_claude_update_cycle(idle_grace=300)
 
@@ -147,8 +147,8 @@ class TestBotUpdateCycle:
             latest_version="0.2.205",
         )
         with (
-            patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
-            patch("claude_tg.bot.apply_update", new=AsyncMock()) as mock_apply,
+            patch("claude_tg.bot_maintenance.check_for_update", new=AsyncMock(return_value=check)),
+            patch("claude_tg.bot_maintenance.apply_update", new=AsyncMock()) as mock_apply,
         ):
             status = await bot._run_claude_update_cycle(idle_grace=300)
 
@@ -171,8 +171,8 @@ class TestBotUpdateCycle:
         res = UpdateResult(updated=True, old_version="0.2.204", new_version="0.2.205")
 
         with (
-            patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
-            patch("claude_tg.bot.apply_update", new=AsyncMock(return_value=res)),
+            patch("claude_tg.bot_maintenance.check_for_update", new=AsyncMock(return_value=check)),
+            patch("claude_tg.bot_maintenance.apply_update", new=AsyncMock(return_value=res)),
         ):
             status = await bot._run_claude_update_cycle(idle_grace=300)
 
