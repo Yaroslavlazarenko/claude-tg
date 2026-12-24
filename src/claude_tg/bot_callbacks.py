@@ -3,29 +3,67 @@ import json
 import logging
 
 from telegram import Update
+from telegram.constants import CallbackQueryLimit
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from .bg_status import is_active_headless_task
 from .message_context import _extract_thread_id
 from .message_chain import TOOL_MODE_DESCRIPTIONS, TOOL_MODES, next_tool_mode
+from .session import _ChatSession
+from .tg_send import with_retry
 
 logger = logging.getLogger(__name__)
+
+
+def _query_chat_id(query) -> int:
+    """Chat of the pressed button. An inaccessible message may have `chat` but no `chat_id`."""
+    message = query.message
+    if message is None:
+        return query.from_user.id
+    return message.chat_id if hasattr(message, "chat_id") else message.chat.id
+
+
+async def _answer(query, text: str = "") -> None:
+    """Tell Telegram that a button press is handled, with an optional toast.
+
+    Telegram refuses this for an old press, made while the bot was restarting, say.
+    The button must do its work all the same.
+    """
+    try:
+        await query.answer(text[: CallbackQueryLimit.ANSWER_CALLBACK_QUERY_TEXT_LENGTH] or None)
+    except TelegramError as e:
+        logger.info("Button press %s not answered: %s", query.data, e)
 
 
 class CallbacksMixin:
     """Inline button and native stop button handlers."""
 
+    def _chat_for_query(self, query, chat_id: int) -> _ChatSession:
+        """Session of the pressed button."""
+        message = query.message
+        if message is not None and not getattr(message, "is_accessible", True):
+            # It does not tell its topic any more: find the turn that writes to this message
+            for task in self._tasks.values():
+                message_id, _ = self._extract_stream_message_info(task.stream)
+                if task.chat_id == chat_id and message_id == message.message_id:
+                    return task
+        return self._get_chat(chat_id, thread_id=_extract_thread_id(message, chat_id))
+
     async def handle_cancel_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
-        await query.answer()
-        chat_id = query.message.chat_id if query.message else query.from_user.id
+        await _answer(query)
+        chat_id = _query_chat_id(query)
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             return
-        thread_id = _extract_thread_id(query.message, chat_id)
-        chat = self._get_chat(chat_id, thread_id=thread_id)
+        chat = self._chat_for_query(query, chat_id)
         if query.data == "claude_cancel":
             if not chat.runner.is_processing:
-                await query.edit_message_text("Nothing running.")
+                try:
+                    await query.edit_message_text("Nothing running.")
+                except (BadRequest, TypeError) as e:
+                    # Pressed twice, deleted or too old; PTB raises TypeError without a message to edit
+                    logger.debug("Pressed message not updated: %s", e)
                 return
             await chat.runner.cancel()
             chat.reset_deferred_done()
@@ -38,27 +76,27 @@ class CallbacksMixin:
         query = update.callback_query
         if query is None:
             return
-        chat_id = query.message.chat_id if query.message else query.from_user.id
+        chat_id = _query_chat_id(query)
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
-            await query.answer()
+            await _answer(query)
             return
         data = query.data or ""
         parts = data.split(":", 1)
         if len(parts) != 2 or parts[0] != "stop_bg":
-            await query.answer()
+            await _answer(query)
             return
         try:
             tid = int(parts[1])
         except ValueError:
-            await query.answer("Invalid task ID")
+            await _answer(query, "Invalid task ID")
             return
         task = self._find_task(tid)
         if task is None or not task.is_task or task.has_topic or not is_active_headless_task(task):
-            await query.answer("Task already stopped")
+            await _answer(query, "Task already stopped")
             self._notify_bg_status()
             return
         label = (task.title or f"Task {tid}").strip()[:30]
-        await query.answer(f"⏹ Stopping: {label}")
+        await _answer(query, f"⏹ Stopping: {label}")
         try:
             await self.close_task(tid, chat_id=task.chat_id)
         except KeyError:
@@ -73,11 +111,10 @@ class CallbacksMixin:
     async def handle_tools_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline buttons for toggling or choosing tool output mode."""
         query = update.callback_query
-        chat_id = query.message.chat_id if query.message else query.from_user.id
+        chat_id = _query_chat_id(query)
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
-            await query.answer()
+            await _answer(query)
             return
-        thread_id = _extract_thread_id(query.message, chat_id)
         data = query.data or ""
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
@@ -88,20 +125,20 @@ class CallbacksMixin:
                     chat_id = int(parts[2])
                 except ValueError:
                     pass
-            chat = self._get_chat(chat_id, thread_id=thread_id)
+            chat = self._chat_for_query(query, chat_id)
             new_mode = next_tool_mode(self.get_tool_mode(chat_id))
             self.set_tool_mode(chat_id, new_mode)
             if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
                 await chat.stream.set_tool_mode(new_mode, reply_markup=self._stream_keyboard(chat_id))
-            await query.answer(f"Tools: {new_mode} — {TOOL_MODE_DESCRIPTIONS[new_mode]}")
+            await _answer(query, f"Tools: {new_mode} — {TOOL_MODE_DESCRIPTIONS[new_mode]}")
             return
 
         if action == "set" and len(parts) > 2:
             target = parts[2].strip().lower()
             if target not in TOOL_MODES:
-                await query.answer("Unknown mode")
+                await _answer(query, "Unknown mode")
                 return
-            chat = self._get_chat(chat_id, thread_id=thread_id)
+            chat = self._chat_for_query(query, chat_id)
             mode = self.set_tool_mode(chat_id, target)
             if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
                 await chat.stream.set_tool_mode(mode, reply_markup=self._stream_keyboard(chat_id))
@@ -112,10 +149,10 @@ class CallbacksMixin:
                 )
             except Exception:
                 pass
-            await query.answer(f"Tools: {mode} — {TOOL_MODE_DESCRIPTIONS[mode]}")
+            await _answer(query, f"Tools: {mode} — {TOOL_MODE_DESCRIPTIONS[mode]}")
             return
 
-        await query.answer()
+        await _answer(query)
 
     async def handle_stop_generation(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Native stop button on a streamed draft (Bot API 10.4).
@@ -148,24 +185,23 @@ class CallbacksMixin:
     async def _handle_asking_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline button clicks from ask_user_with_buttons."""
         query = update.callback_query
-        chat_id = query.message.chat_id if query.message else query.from_user.id
+        chat_id = _query_chat_id(query)
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
-            await query.answer()
+            await _answer(query)
             return
-        thread_id = _extract_thread_id(query.message, chat_id)
-        chat = self._get_chat(chat_id, thread_id=thread_id)
+        chat = self._chat_for_query(query, chat_id)
 
         # Parse: askq:{qid}:{action}
         parts = query.data.split(":", 2)
         if len(parts) < 3:
-            await query.answer("❌")
+            await _answer(query, "❌")
             return
 
         _, qid, action = parts
         queue_file = self._asking_queue_dir / f"{qid}.json"
 
         if not queue_file.exists():
-            await query.answer("⏰ Expired")
+            await _answer(query, "⏰ Expired")
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
@@ -175,7 +211,7 @@ class CallbacksMixin:
         try:
             data = json.loads(queue_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            await query.answer("❌ Error")
+            await _answer(query, "❌ Error")
             return
 
         options = data.get("options", [])
@@ -184,16 +220,20 @@ class CallbacksMixin:
         # "Other" — wait for text input
         if action == "other":
             chat.waiting_text_for_askq = qid
-            await query.answer()
+            await _answer(query)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
             send_kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
-            await context.bot.send_message(
-                chat_id=chat.chat_id,
-                text="✏️ Type your own answer:",
-                **send_kwargs,
+            await with_retry(
+                lambda: context.bot.send_message(
+                    chat_id=chat.chat_id,
+                    text="✏️ Type your own answer:",
+                    **send_kwargs,
+                ),
+                what="request for a typed answer",
+                max_wait=10.0,  # other updates wait meanwhile
             )
             return
 
@@ -201,12 +241,12 @@ class CallbacksMixin:
         if action == "done" and multi_select:
             selected = data.get("selected", [])
             if not selected:
-                await query.answer("Pick at least one option")
+                await _answer(query, "Pick at least one option")
                 return
             data["status"] = "answered"
             data["answer"] = selected
             queue_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            await query.answer("✅")
+            await _answer(query, "✅")
             try:
                 await query.edit_message_text(
                     f"{data['question']}\n\n✅ Selected: {', '.join(selected)}"
@@ -219,11 +259,11 @@ class CallbacksMixin:
         try:
             idx = int(action)
         except ValueError:
-            await query.answer("❌")
+            await _answer(query, "❌")
             return
 
         if idx >= len(options):
-            await query.answer("❌")
+            await _answer(query, "❌")
             return
 
         selected_text = options[idx]
@@ -241,7 +281,7 @@ class CallbacksMixin:
             # and number-keyboard via the shared helper.
             from .askq_ui import build_ask_text, build_ask_keyboard
             queue_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            await query.answer(f"{'✅' if selected_text in selected else '⬜'} {selected_text}")
+            await _answer(query, f"{'✅' if selected_text in selected else '⬜'} {selected_text}")
             try:
                 await query.edit_message_text(
                     build_ask_text(data["question"], options, selected, True),
@@ -255,7 +295,7 @@ class CallbacksMixin:
         data["status"] = "answered"
         data["answer"] = selected_text
         queue_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        await query.answer(f"✅ {selected_text}")
+        await _answer(query, f"✅ {selected_text}")
         try:
             await query.edit_message_text(
                 f"{data['question']}\n\n✅ {selected_text}"

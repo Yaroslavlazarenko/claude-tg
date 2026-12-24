@@ -78,6 +78,8 @@ class _ChatSession:
         self.topic_deleted: bool = False
         self.last_topic_title: str = ""
         self.current_activity: str = ""
+        self.activity_over: bool = False  # the tool named in current_activity has returned
+        self.activity_since: float = 0.0  # monotonic start of the current step of the turn
         self.last_prompt: str = ""
         self.last_reply: str = ""
         self.recent_events: deque[str] = deque(maxlen=40)
@@ -149,6 +151,9 @@ class _ChatSession:
         return self.thread_id is not None
 
     def record_event(self, kind: str, detail: str) -> None:
+        if kind in ("USER", "TOOL", "SUBAGENT", "RESULT"):  # a step of the turn starts or ends
+            self.activity_over = kind == "RESULT"
+            self.activity_since = time.monotonic()
         ts = time.strftime("%H:%M:%S", time.gmtime())
         clean = (detail or "").replace("\n", " ").strip()[:240]
         self.recent_events.append(f"[{ts}] {kind}: {clean}" if clean else f"[{ts}] {kind}")
@@ -176,6 +181,17 @@ class _ChatSession:
             "last_reply": self.last_reply[:1000],
             "session_cost_usd": round(self.session_cost, 4),
         }
+        background = [
+            {
+                "kind": t.kind,
+                "description": t.description[:200],
+                "elapsed_seconds": int(time.monotonic() - t.started_at),
+            }
+            for t in self.runner.background_tasks()
+            if t.kind == "agent" or not t.foreground  # a foreground command is the current activity
+        ]
+        if background:
+            data["background"] = background
         if self.fallback_reason:
             data["fallback_reason"] = self.fallback_reason
         if self.has_topic:

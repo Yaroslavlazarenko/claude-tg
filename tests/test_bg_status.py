@@ -20,6 +20,7 @@ from claude_tg.bg_status import (
 )
 from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
+from claude_tg.runner import BackgroundTask
 
 
 class _Clock:
@@ -59,6 +60,8 @@ def _make_fake_task(
         is_processing=is_processing,
         has_active_background_tasks=lambda: bool(bg_task_ids),
         active_background_task_ids=lambda: bg_task_ids,
+        background_tasks=lambda: [BackgroundTask(i, kind="agent", started_at=0.0) for i in sorted(bg_task_ids)],
+        bg_tasks_last_cleared_at=0.0,
     )
     return SimpleNamespace(
         chat_id=chat_id,
@@ -69,7 +72,10 @@ def _make_fake_task(
         status=status,
         status_note=status_note,
         current_activity=current_activity,
+        activity_over=False,
+        activity_since=0.0,
         deferred_task_done=deferred_task_done,
+        deferred_done_since=0.0,
         last_result_bg_tasks=last_result_bg_tasks,
         turn_started=turn_started,
         last_activity=last_activity,
@@ -157,9 +163,8 @@ class TestFormatting:
             bg_task_ids=frozenset({"bg1", "bg2"}),
             turn_started=now - 45,
         )
-        text, _, _ = build_status_message([t_bg], now=now)
-        assert "waiting for subagents (2)" in text
-        assert "(45s)" in text
+        text, _, _ = build_status_message([t_bg], now=now, now_mono=45.0)
+        assert "waiting for 2 subagents (45s)" in text
 
         many = [
             _make_fake_task(

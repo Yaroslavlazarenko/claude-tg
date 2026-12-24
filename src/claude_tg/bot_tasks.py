@@ -7,9 +7,10 @@ import uuid
 from pathlib import Path
 
 from telegram import Update
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
+from .bg_status import _task_activity_text, fit_message
 from .message_context import _extract_thread_id
 from .session import (
     _MAX_TASK_REPORTS,
@@ -20,12 +21,20 @@ from .session import (
     _format_topic_title,
     _topic_link,
 )
+from .tg_send import with_retry
 
 logger = logging.getLogger(__name__)
+
+# claude-tg-mcp, which calls create_task and message_task, gives up after 20 s and reports a failure
+# (Claude may then create the task again). One stuck request alone can take that long.
+_TOPIC_MESSAGE_TIMEOUT = 10.0
 
 
 class TasksMixin:
     """Forum topic and headless background tasks (Claude Duet-style)."""
+
+    # Groups that answered Forbidden to a new topic (say, the bot was kicked): not asked again until restart
+    _topics_forbidden: frozenset[int] = frozenset()
 
     async def _refresh_bot_topic_info(self, bot=None, *, force: bool = False) -> None:
         """Cache bot username and private-chat topic capability flags from get_me()."""
@@ -114,11 +123,14 @@ class TasksMixin:
         else:
             msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] done{tail}"
         try:
-            await tg_bot.send_message(
-                chat_id=task.chat_id,
-                text=msg,
-                disable_web_page_preview=True,
-                disable_notification=silent,
+            await with_retry(
+                lambda: tg_bot.send_message(
+                    chat_id=task.chat_id,
+                    text=msg,
+                    disable_web_page_preview=True,
+                    disable_notification=silent,
+                ),
+                what=f"{status} notification of task {task.thread_id}",
             )
             self.conversation_log.log_direct(msg, chat_id=task.chat_id)
         except Exception as e:
@@ -368,8 +380,7 @@ class TasksMixin:
             await self._refresh_bot_topic_info(force=(self._has_topics_enabled is not True))
 
         clean_title = (title or "Task").strip()[:120]
-        use_topic = True
-        fallback_reason = ""
+        fallback_reason = ""  # set: no topic, the task runs in the background
         target_cid = requested_cid if requested_cid else self._default_tasks_chat_id()
 
         if requested_cid < 0:
@@ -379,27 +390,25 @@ class TasksMixin:
             if sg is not None:
                 target_cid = sg
             else:
-                use_topic = False
-                target_cid = requested_cid or self.config.chat_id
                 fallback_reason = "topics_unavailable"
 
-        tid: int
-        if use_topic:
+        if target_cid in self._topics_forbidden:
+            fallback_reason = "topics_forbidden: the group refused the bot before"
+        if not fallback_reason:
             try:
                 topic = await self._app.bot.create_forum_topic(chat_id=target_cid, name=clean_title)
                 tid = int(topic.message_thread_id)
             except (Forbidden, BadRequest) as e:
-                msg = str(e)
-                use_topic = False
-                fallback_reason = f"topic_create_failed: {msg[:180]}"
+                fallback_reason = f"topic_create_failed: {str(e)[:180]}"
                 logger.warning(
                     "create_forum_topic failed for chat_id=%s (%s); falling back to headless background task",
                     target_cid,
-                    msg,
+                    e,
                 )
-                target_cid = requested_cid or self.config.chat_id
-                tid = self._allocate_headless_task_id()
-        else:
+                if isinstance(e, Forbidden):
+                    self._topics_forbidden |= {target_cid}
+        if fallback_reason:
+            target_cid = requested_cid or self.config.chat_id
             tid = self._allocate_headless_task_id()
 
         resolved_dir = work_dir or self.config.work_dir
@@ -412,7 +421,7 @@ class TasksMixin:
             thread_id=tid,
             title=clean_title,
             work_dir=resolved_dir,
-            has_topic=use_topic,
+            has_topic=not fallback_reason,
         )
         if fallback_reason:
             task.fallback_reason = fallback_reason
@@ -429,16 +438,33 @@ class TasksMixin:
         if prompt and prompt.strip():
             ctx = type("_Ctx", (), {"bot": self._app.bot})()
             if task.has_topic:
-                await self._app.bot.send_message(
-                    chat_id=target_cid,
-                    message_thread_id=tid,
-                    text=f"📌 Task: {prompt.strip()[:3500]}",
-                    disable_web_page_preview=True,
-                )
+                await self._show_in_topic(task, f"📌 Task: {prompt.strip()[:3500]}")
             task.buffer.append(prompt.strip())
             await self._schedule_debounce(ctx, task)
 
         return task.to_status_dict(include_events=True, bot_username=self._bot_username)
+
+    async def _show_in_topic(self, task: _ChatSession, text: str) -> None:
+        """Post the prompt a task is about to get into its topic.
+
+        If Telegram is only slow or busy, the task gets its prompt without the post.
+        A refusal (topic deleted, no access) is raised: the task could not answer either.
+        """
+        try:
+            async with asyncio.timeout(_TOPIC_MESSAGE_TIMEOUT):
+                await with_retry(
+                    lambda: self._app.bot.send_message(
+                        chat_id=task.chat_id,
+                        message_thread_id=task.thread_id,
+                        text=text,
+                        disable_web_page_preview=True,
+                    ),
+                    what=f"prompt for the topic of task {task.thread_id}",
+                )
+        except (BadRequest, Forbidden):
+            raise
+        except (TelegramError, TimeoutError) as e:
+            logger.warning("Prompt of task %s not shown in its topic: %r", task.thread_id, e)
 
     async def send_to_task(
         self,
@@ -460,12 +486,7 @@ class TasksMixin:
         ctx = type("_Ctx", (), {"bot": self._app.bot})()
         task.record_event("MAIN→TASK", text[:160])
         if task.has_topic:
-            await self._app.bot.send_message(
-                chat_id=task.chat_id,
-                message_thread_id=task.thread_id,
-                text=f"📨 From the main chat: {text[:3500]}",
-                disable_web_page_preview=True,
-            )
+            await self._show_in_topic(task, f"📨 From the main chat: {text[:3500]}")
         task.buffer.append(text)
         await self._schedule_debounce(ctx, task)
         return task.to_status_dict(include_events=True, bot_username=self._bot_username)
@@ -706,8 +727,11 @@ class TasksMixin:
         for t in tasks:
             st = t.get("status") or "idle"
             icon = _TASK_STATUS_ICONS.get(st, "⚪")
-            detail = t.get("status_note") if st == "needs_input" and t.get("status_note") else t.get("current_activity")
-            act = f" — {detail[:60]}" if detail else ""
+            if st == "needs_input":
+                detail = t["status_note"][:60]  # the icon already says that the task waits
+            else:
+                detail = _task_activity_text(self._tasks[(t["chat_id"], t["thread_id"])])
+            act = f" — {detail}" if detail else ""
             label_id = str(t["thread_id"]) if t.get("has_topic", True) else f"bg #{t['thread_id']}"
             lines.append(f"{icon} [{label_id}] {t['title']}{act}")
-        await update.message.reply_text("\n".join(lines))
+        await update.message.reply_text(fit_message(lines))
