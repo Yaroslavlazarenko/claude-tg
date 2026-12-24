@@ -67,6 +67,7 @@ class StreamParser:
     def __init__(self):
         self._last_turn_input: int = 0  # Track last turn's input tokens
         self._context_window: int = 200_000  # Updated from modelUsage when available
+        self._saw_text_delta: bool = False  # Guards fallback text extraction on stream=False
 
     def parse(self, data: dict) -> RunnerEvent | None:
         if not isinstance(data, dict):
@@ -110,9 +111,12 @@ class StreamParser:
         if inner_type == "content_block_delta":
             delta = inner.get("delta", {})
             if delta.get("type") == "text_delta":
+                txt = delta.get("text", "")
+                if txt:
+                    self._saw_text_delta = True
                 return RunnerEvent(
                     type=EventType.TEXT_DELTA,
-                    text=delta.get("text", ""),
+                    text=txt,
                 )
 
         elif inner_type == "content_block_start":
@@ -145,12 +149,23 @@ class StreamParser:
             return None
         for block in content:
             if isinstance(block, dict) and block.get("type") == "tool_use":
+                self._saw_text_delta = False
                 return RunnerEvent(
                     type=EventType.TOOL_USE,
                     tool_name=block.get("name", ""),
                     tool_input=block.get("input", {}),
                     tool_id=block.get("id", ""),
                 )
+        # Fallback for non-streaming responses (e.g. proxy fallback with stream=False)
+        # where Claude CLI emits full text in the `assistant` event with no text_delta.
+        if not self._saw_text_delta:
+            texts = [
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+            ]
+            if texts:
+                return RunnerEvent(type=EventType.TEXT_DELTA, text="".join(texts))
         return None
 
     def _parse_user(self, data: dict) -> RunnerEvent | None:
@@ -223,6 +238,7 @@ class StreamParser:
 
         # Reset for next execution
         self._last_turn_input = 0
+        self._saw_text_delta = False
 
         return RunnerEvent(
             type=EventType.RESULT,

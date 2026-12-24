@@ -1160,14 +1160,19 @@ class ClaudeTelegramBot:
                         await stream.push_tool_result(html)
                     last_tool_name = ""
                 elif event.type == EventType.RESULT:
+                    full_reply = "".join(response_text)
+                    if not full_reply.strip() and event.text and event.text.strip():
+                        await stream.push_text(event.text)
+                        response_text.append(event.text)
+                        full_reply = event.text
                     chat.session_cost += event.cost_usd
                     duration = event.duration_ms // 1000
                     ctx_str = f" · ctx {event.context_pct:.0f}%" if event.context_pct is not None else ""
                     model_str = f" · {event.model}" if event.model else ""
                     footer = f"⏱ {duration}s · {event.num_turns} turns{ctx_str}{model_str}"
                     await stream.finalize(footer=footer)
-                    self.conversation_log.log_assistant("".join(response_text), chat_id=chat.chat_id)
-                    chat.turn_replies.append("".join(response_text))
+                    self.conversation_log.log_assistant(full_reply, chat_id=chat.chat_id)
+                    chat.turn_replies.append(full_reply)
                     return True
             # EOF without RESULT — process died
             self.conversation_log.log_assistant("".join(response_text), chat_id=chat.chat_id)

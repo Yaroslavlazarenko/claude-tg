@@ -295,3 +295,27 @@ class TestEventQueue:
         assert r2.session_id is None
         assert not state.exists()
 
+    def test_assistant_text_fallback_when_no_stream_delta(self):
+        parser = StreamParser()
+        # Non-streaming response (stream=False): text arrives only in `assistant`
+        ev = parser.parse({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "Hello from fallback"}]},
+            "session_id": "s1",
+        })
+        assert ev is not None
+        assert ev.type == EventType.TEXT_DELTA
+        assert ev.text == "Hello from fallback"
+
+        # Streaming response: text_delta already arrived, so `assistant` must not duplicate it
+        parser2 = StreamParser()
+        d = parser2.parse(make_text_delta("streamed"))
+        assert d is not None and d.type == EventType.TEXT_DELTA
+        dup = parser2.parse({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "streamed"}]},
+            "session_id": "s1",
+        })
+        assert dup is None
+
+
