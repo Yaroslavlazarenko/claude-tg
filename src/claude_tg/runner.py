@@ -535,6 +535,11 @@ class ClaudeRunner:
                 logger.warning("HeaderCaptureProxy failed to start, using direct URL: %s", e)
 
         is_task = self.env_overrides.get("CLAUDE_TG_IS_TASK") == "1"
+        chat_id_str = (self.env_overrides.get("TELEGRAM_CHAT_ID") or "").strip()
+        is_supergroup = chat_id_str.startswith("-")
+        raw_port = (self.env_overrides.get("CLAUDE_TG_TRIGGER_PORT") or "").strip()
+        has_task_api = bool(raw_port and raw_port != "0")
+        duet_prompt: str | None = None
         if is_task:
             duet_prompt = (
                 "You are running inside a dedicated Telegram Forum Topic Task "
@@ -544,7 +549,7 @@ class ClaudeRunner:
                 "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
                 "When you finish your final reply, the bot automatically marks this task `done` and notifies the main chat."
             )
-        else:
+        elif is_supergroup or has_task_api:
             duet_prompt = (
                 "You are the main Telegram thread (Claude Duet-style). "
                 "Answer quick questions, lookups, and small edits inline here. "
@@ -559,10 +564,14 @@ class ClaudeRunner:
                 "with `close_task` when appropriate."
             )
 
+        system_prompt: dict[str, Any] = {"type": "preset", "preset": "claude_code"}
+        if duet_prompt:
+            system_prompt["append"] = duet_prompt
+
         return ClaudeAgentOptions(
             cwd=self.work_dir,
             # Keep the default Claude Code system prompt & user/project/local settings.
-            system_prompt={"type": "preset", "preset": "claude_code", "append": duet_prompt},
+            system_prompt=system_prompt,
             setting_sources=["user", "project", "local"],
             permission_mode="bypassPermissions",
             include_partial_messages=True,

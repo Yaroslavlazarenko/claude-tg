@@ -102,3 +102,103 @@ class TestSendTelegramFile:
              patch("telegram.Bot", return_value=mock_bot):
             with pytest.raises(Exception, match="API error"):
                 asyncio.run(send_telegram_file(str(tmp_file)))
+
+    def test_sends_message_thread_id_when_in_topic(self, tmp_file):
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "42"}
+        mock_bot = _mock_bot()
+
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            asyncio.run(send_telegram_file(str(tmp_file)))
+
+        call_kwargs = mock_bot.send_document.call_args[1]
+        assert call_kwargs["message_thread_id"] == 42
+
+    def test_omits_message_thread_id_for_general_topic(self, tmp_file):
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "1"}
+        mock_bot = _mock_bot()
+
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            asyncio.run(send_telegram_file(str(tmp_file)))
+
+        call_kwargs = mock_bot.send_document.call_args[1]
+        assert "message_thread_id" not in call_kwargs
+
+
+class TestThreadIdAndChatIdPropagation:
+    def test_send_telegram_message_passes_thread_id(self):
+        from claude_tg.mcp_server import send_telegram_message
+
+        mock_bot = MagicMock()
+        mock_bot.do_api_request = AsyncMock(side_effect=Exception("no rich"))
+        mock_bot.send_message = AsyncMock()
+        mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
+        mock_bot.__aexit__ = AsyncMock(return_value=False)
+
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "55"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            res = asyncio.run(send_telegram_message("hello topic"))
+
+        assert "Message sent" in res
+        assert mock_bot.send_message.call_args.kwargs["message_thread_id"] == 55
+        # _send_rich also got message_thread_id
+        assert mock_bot.do_api_request.call_args.kwargs["api_kwargs"]["message_thread_id"] == 55
+
+    def test_send_telegram_widget_passes_thread_id(self, tmp_path):
+        from claude_tg.mcp_server import send_telegram_widget
+
+        html_file = tmp_path / "w.html"
+        html_file.write_text("<h1>hi</h1>")
+        mock_bot = MagicMock()
+        mock_bot.do_api_request = AsyncMock()
+        mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
+        mock_bot.__aexit__ = AsyncMock(return_value=False)
+
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "77"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            res = asyncio.run(send_telegram_widget(str(html_file)))
+
+        assert "Widget sent" in res
+        assert mock_bot.do_api_request.call_args.kwargs["api_kwargs"]["message_thread_id"] == 77
+
+    def test_ask_user_with_buttons_passes_thread_id(self, tmp_path):
+        from claude_tg.mcp_server import ask_user_with_buttons
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock()
+        mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
+        mock_bot.__aexit__ = AsyncMock(return_value=False)
+
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "-100123",
+            "TELEGRAM_THREAD_ID": "88",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            res = asyncio.run(ask_user_with_buttons("Pick one", ["A", "B"], timeout=0))
+
+        assert "timeout" in res.lower()
+        assert mock_bot.send_message.call_args.kwargs["message_thread_id"] == 88
+
+    def test_task_api_tools_include_chat_id(self):
+        from claude_tg.mcp_server import close_task, get_task_status, message_task, set_task_status
+
+        env = {"TELEGRAM_CHAT_ID": "-100999", "TELEGRAM_THREAD_ID": "12"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch("claude_tg.mcp_server._task_api_request_sync", return_value="{}") as req:
+            asyncio.run(get_task_status(12))
+            assert req.call_args.args == ("GET", "/tasks/12?chat_id=-100999")
+
+            asyncio.run(message_task(12, "ping"))
+            assert req.call_args.args == ("POST", "/tasks/12/message", {"message": "ping", "chat_id": -100999})
+
+            asyncio.run(set_task_status("done", "ok"))
+            assert req.call_args.args == ("POST", "/tasks/12/status", {"status": "done", "summary": "ok", "chat_id": -100999})
+
+            asyncio.run(close_task(12))
+            assert req.call_args.args == ("POST", "/tasks/12/close", {"chat_id": -100999})

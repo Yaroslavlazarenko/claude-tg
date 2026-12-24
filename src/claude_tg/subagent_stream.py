@@ -14,8 +14,17 @@ import html
 import json
 import os
 import time
+from pathlib import Path
 
-PROJ = "/root/.claude/projects/-root"
+
+def _project_dir(work_dir: str | None = None) -> str:
+    """Resolve Claude Code project transcript directory for work_dir."""
+    resolved = os.path.abspath(work_dir or os.getcwd())
+    slug = resolved.replace("/", "-")
+    return str(Path.home() / ".claude" / "projects" / slug)
+
+
+PROJ = _project_dir()
 _ICON = {"Bash": "▶️", "Read": "📄", "Write": "✏️", "Edit": "✏️",
          "Grep": "🔎", "Glob": "🔎", "Task": "🤖", "Agent": "🤖",
          "WebFetch": "🌐", "TodoWrite": "📝"}
@@ -54,11 +63,12 @@ def _plural_steps(n: int) -> str:
     return f"{n} {w}"
 
 
-async def _find_agent_file(tool_use_id: str) -> str | None:
+async def _find_agent_file(tool_use_id: str, project_dir: str | None = None) -> str | None:
     """Найти agent-<id>.jsonl по toolUseId в meta.json (поллинг)."""
+    base = project_dir or PROJ
     deadline = time.monotonic() + _FIND_TIMEOUT
     while time.monotonic() < deadline:
-        for meta in glob.glob(f"{PROJ}/*/subagents/*.meta.json"):
+        for meta in glob.glob(f"{base}/*/subagents/*.meta.json"):
             try:
                 if json.load(open(meta, encoding="utf-8")).get("toolUseId") == tool_use_id:
                     return meta[:-len(".meta.json")] + ".jsonl"
@@ -93,9 +103,12 @@ def _ingest(chunk: str, steps: list[str], prev_final: str) -> str:
 class SubagentStreamer:
     """Один экземпляр на турн. Стримит субагентов в отдельные сообщения."""
 
-    def __init__(self, bot, chat_id):
+    def __init__(self, bot, chat_id, message_thread_id: int | None = None, work_dir: str | None = None):
         self.bot = bot
         self.chat_id = chat_id
+        tid = int(message_thread_id) if message_thread_id else 0
+        self.message_thread_id: int | None = tid if tid > 1 else None
+        self.project_dir: str | None = _project_dir(work_dir) if work_dir else None
         self._tasks: dict[str, asyncio.Task] = {}
 
     async def start(self, tool_use_id: str, description: str, agent_type: str):
@@ -140,13 +153,15 @@ class SubagentStreamer:
         if atype:
             header += f" <i>[{html.escape(atype)}]</i>"
         try:
+            kwargs = {"message_thread_id": self.message_thread_id} if self.message_thread_id else {}
             msg = await self.bot.send_message(
                 self.chat_id, f"{header}\n⏳ запуск…",
-                parse_mode="HTML", disable_web_page_preview=True)
+                parse_mode="HTML", disable_web_page_preview=True,
+                **kwargs)
         except Exception:
             return
         mid = msg.message_id
-        path = await _find_agent_file(tool_use_id)
+        path = await _find_agent_file(tool_use_id, project_dir=self.project_dir)
         if not path:
             await self._edit(mid, header, [], False)
             return

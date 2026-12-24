@@ -10,8 +10,11 @@ import logging
 from collections import deque
 from pathlib import Path
 
+from urllib.parse import parse_qs
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import MessageOriginType
+from telegram.error import BadRequest, Forbidden
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -32,8 +35,19 @@ from .conversation_log import ConversationLog
 from .review import ReviewHandler
 from .updater import apply_update, check_for_update
 
+def _resolve_turn_state_path(work_dir: str) -> Path:
+    """Resolve turn-state JSON path: env override, writable /run/claude-tg, else {work_dir}/data/turn.json."""
+    override = os.environ.get("CLAUDE_TG_TURN_STATE_PATH", "").strip()
+    if override:
+        return Path(override)
+    run_dir = Path("/run/claude-tg")
+    if run_dir.is_dir() and os.access(run_dir, os.W_OK):
+        return run_dir / "turn.json"
+    return Path(work_dir) / "data" / "turn.json"
+
+
 # Живое состояние текущего хода — читают внешние вотчдоги (feanor_alert.sh).
-TURN_STATE_PATH = Path("/run/claude-tg/turn.json")
+TURN_STATE_PATH = _resolve_turn_state_path(os.environ.get("CLAUDE_WORK_DIR", os.getcwd()))
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +63,7 @@ class _LazyStream:
 
     _TOOL_REPLAY_LIMIT = 15
 
-    def __init__(self, factory, bot, chat_id: int):
+    def __init__(self, factory, bot, chat_id: int, message_thread_id: int | None = None):
         self._factory = factory
         self._real: TelegramStream | None = None
         self._tool_lines: list[str] = []
@@ -57,6 +71,7 @@ class _LazyStream:
         # / stream.chat_id напрямую — им сообщение-плейсхолдер не нужно.
         self.bot = bot
         self.chat_id = chat_id
+        self.message_thread_id = normalize_thread_id(message_thread_id)
 
     async def start(self):
         return None  # создание отложено до первого текста
@@ -201,6 +216,17 @@ def normalize_thread_id(thread_id: int | None) -> int | None:
     return None if tid <= 1 else tid
 
 
+def _extract_thread_id(message, chat_id: int | None = None) -> int | None:
+    """Extract normalized forum topic thread_id from a Telegram message."""
+    if message is None:
+        return None
+    raw_tid = getattr(message, "message_thread_id", None)
+    cid = chat_id if chat_id is not None else getattr(message, "chat_id", None)
+    if raw_tid and (getattr(message, "is_topic_message", False) or (cid is not None and cid < 0)):
+        return normalize_thread_id(raw_tid)
+    return None
+
+
 _TASK_STATUS_ICONS = {
     "working": "🔄",
     "running": "🔄",
@@ -253,22 +279,24 @@ class _ChatSession:
         self.last_reply: str = ""
         self.recent_events: deque[str] = deque(maxlen=40)
 
+        env_overrides: dict[str, str] = {}
+        if chat_id:
+            env_overrides["TELEGRAM_CHAT_ID"] = str(chat_id)
+        if config.trigger_port:
+            env_overrides["CLAUDE_TG_TRIGGER_PORT"] = str(config.trigger_port)
+
         if self.thread_id is not None:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}_{self.thread_id}.json"
-            env_overrides = {
-                "TELEGRAM_CHAT_ID": str(chat_id),
-                "TELEGRAM_THREAD_ID": str(self.thread_id),
-                "CLAUDE_TG_IS_TASK": "1",
-            }
+            env_overrides["TELEGRAM_THREAD_ID"] = str(self.thread_id)
+            env_overrides["CLAUDE_TG_IS_TASK"] = "1"
         else:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
-            env_overrides = {"TELEGRAM_CHAT_ID": str(chat_id)} if chat_id else None
 
         self.runner = ClaudeRunner(
             work_dir=self.work_dir,
             model=config.model,
             max_budget=config.max_budget,
-            env_overrides=env_overrides,
+            env_overrides=env_overrides or None,
             session_state_path=session_state_path,
         )
         self.stream: TelegramStream | None = None
@@ -374,6 +402,7 @@ class ClaudeTelegramBot:
         # Asking queue (for ask_user_with_buttons MCP tool)
         self._asking_queue_dir = Path(config.work_dir) / "data" / "asking_queue"
         self._asking_queue_dir.mkdir(parents=True, exist_ok=True)
+        self._turn_state_path = _resolve_turn_state_path(config.work_dir)
 
     def _load_tasks_state(self) -> None:
         if not self._tasks_state_path.is_file():
@@ -541,11 +570,7 @@ class ClaudeTelegramBot:
         if not self._is_authorized(update):
             return None
         msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
-        thread_id = None
-        if msg is not None:
-            raw_tid = getattr(msg, "message_thread_id", None)
-            if raw_tid and (getattr(msg, "is_topic_message", False) or update.effective_chat.id < 0):
-                thread_id = raw_tid
+        thread_id = _extract_thread_id(msg, update.effective_chat.id)
         return self._get_chat(update.effective_chat.id, thread_id=thread_id)
 
     def _all_buffered_media(self, keep: list[str] | None = None) -> list[str]:
@@ -590,15 +615,16 @@ class ClaudeTelegramBot:
         try:
             chats = self._all_sessions() or [chat]
             processing_chats = [c for c in chats if c.runner.is_processing]
-            TURN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = TURN_STATE_PATH.with_suffix(".tmp")
+            state_path = self._turn_state_path
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps({
                 "is_processing": bool(processing_chats),
                 "turn_started": max((c.turn_started for c in chats), default=0.0),
                 "last_event": max((c.turn_last_event for c in chats), default=0.0),
                 "written": now,
             }), encoding="utf-8")
-            tmp.replace(TURN_STATE_PATH)
+            tmp.replace(state_path)
         except Exception as e:
             logger.debug("turn state write failed: %s", e)
 
@@ -767,7 +793,7 @@ class ClaudeTelegramBot:
         chat = self._chat_for_update(update)
         if not chat:
             return
-        for c in list(self._chats.values()):
+        for c in list(self._all_sessions()):
             if c.runner.is_processing:
                 await c.runner.cancel()
                 if c.stream:
@@ -778,6 +804,10 @@ class ClaudeTelegramBot:
         await update.message.reply_text("🔄 Restarting bot...")
         os.environ["_CLAUDE_TG_RESTARTED"] = "1"
         os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = str(chat.chat_id)
+        if chat.thread_id:
+            os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = str(chat.thread_id)
+        else:
+            os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
     # --- Custom commands (from {work_dir}/commands/ directory) ---
@@ -861,12 +891,7 @@ class ClaudeTelegramBot:
         chat_id = query.message.chat_id if query.message else query.from_user.id
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             return
-        msg = query.message
-        thread_id = None
-        if msg is not None:
-            raw_tid = getattr(msg, "message_thread_id", None)
-            if raw_tid and (getattr(msg, "is_topic_message", False) or chat_id < 0):
-                thread_id = raw_tid
+        thread_id = _extract_thread_id(query.message, chat_id)
         chat = self._get_chat(chat_id, thread_id=thread_id)
         if query.data == "claude_cancel":
             if not chat.runner.is_processing:
@@ -912,7 +937,8 @@ class ClaudeTelegramBot:
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             await query.answer()
             return
-        chat = self._get_chat(chat_id)
+        thread_id = _extract_thread_id(query.message, chat_id)
+        chat = self._get_chat(chat_id, thread_id=thread_id)
 
         # Parse: askq:{qid}:{action}
         parts = query.data.split(":", 2)
@@ -948,9 +974,11 @@ class ClaudeTelegramBot:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
+            send_kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
             await context.bot.send_message(
                 chat_id=chat.chat_id,
                 text="✏️ Напиши свой вариант:",
+                **send_kwargs,
             )
             return
 
@@ -1048,6 +1076,11 @@ class ClaudeTelegramBot:
             logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}")
         if fwd:
             text = f"{fwd}:\n{text}"
+        if chat.is_task and chat.status == "closed":
+            chat.status = "working"
+            chat.status_note = ""
+            chat.record_event("REOPENED", "user posted in closed topic")
+            self._save_tasks_state()
         chat.buffer.append(text)
         await self._schedule_debounce(context, chat)
 
@@ -1293,7 +1326,12 @@ class ClaudeTelegramBot:
         recent_sigs: list[str] = []
         last_tool_summary = ""
         pulse_count = 0
-        subagents = SubagentStreamer(stream.bot, stream.chat_id)
+        subagents = SubagentStreamer(
+            stream.bot,
+            stream.chat_id,
+            message_thread_id=getattr(stream, "message_thread_id", None),
+            work_dir=chat.work_dir,
+        )
 
         async def _silence_watchdog():
             nonlocal pulse_count
@@ -1569,6 +1607,7 @@ class ClaudeTelegramBot:
                         lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id, thread_id=c.thread_id),
                         bot=self._app.bot,
                         chat_id=chat.chat_id,
+                        message_thread_id=chat.thread_id,
                     )
                     chat.stream = stream
                     got_result = False
@@ -1925,7 +1964,16 @@ class ClaudeTelegramBot:
                 f"Chat {cid} is not a supergroup with Topics. Configure a supergroup chat_id (< 0)."
             )
         clean_title = (title or "Task").strip()[:120]
-        topic = await self._app.bot.create_forum_topic(chat_id=cid, name=clean_title)
+        try:
+            topic = await self._app.bot.create_forum_topic(chat_id=cid, name=clean_title)
+        except (Forbidden, BadRequest) as e:
+            msg = str(e)
+            low = msg.lower()
+            if any(k in low for k in ("not enough rights", "manage topics", "can_manage_topics", "right", "forum", "topic")):
+                raise PermissionError(
+                    "Bot lacks permission to manage forum topics (enable Topics in the supergroup and grant the bot 'can_manage_topics' admin right)."
+                ) from e
+            raise ValueError(f"Failed to create forum topic: {msg}") from e
         tid = int(topic.message_thread_id)
         resolved_dir = work_dir or self.config.work_dir
         if not os.path.isdir(resolved_dir):
@@ -2017,6 +2065,42 @@ class ClaudeTelegramBot:
             if include_closed or t.status != "closed"
         ]
 
+    async def handle_forum_topic_closed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Sync tasks.json when a user manually closes a forum topic."""
+        if not self._is_authorized(update):
+            return
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        tid = _extract_thread_id(msg, update.effective_chat.id)
+        if not tid:
+            return
+        task = self._find_task(tid, chat_id=update.effective_chat.id)
+        if task is None:
+            return
+        if task.runner.is_processing:
+            await task.runner.cancel()
+        elif task.runner.process_alive:
+            await task.runner.stop()
+        task.status = "closed"
+        task.current_activity = ""
+        task.record_event("CLOSED", "manually in Telegram")
+        self._save_tasks_state()
+
+    async def handle_forum_topic_reopened(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Sync tasks.json when a user manually reopens a forum topic."""
+        if not self._is_authorized(update):
+            return
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        tid = _extract_thread_id(msg, update.effective_chat.id)
+        if not tid:
+            return
+        task = self._find_task(tid, chat_id=update.effective_chat.id)
+        if task is None:
+            return
+        if task.status == "closed":
+            task.status = "idle"
+            task.record_event("REOPENED", "manually in Telegram")
+            self._save_tasks_state()
+
     async def cmd_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
         if not chat:
@@ -2052,6 +2136,7 @@ class ClaudeTelegramBot:
             data = await reader.read(65536)
             method = "POST"
             path = "/"
+            query_params: dict[str, list[str]] = {}
             # Support both raw body and HTTP POST/GET
             if b"\r\n\r\n" in data:
                 head, body = data.split(b"\r\n\r\n", 1)
@@ -2059,7 +2144,13 @@ class ClaudeTelegramBot:
                 if head_lines:
                     parts = head_lines[0].decode(errors="replace").split()
                     if len(parts) >= 2:
-                        method, path = parts[0].upper(), parts[1].split("?", 1)[0]
+                        method = parts[0].upper()
+                        raw_target = parts[1]
+                        if "?" in raw_target:
+                            path, raw_qs = raw_target.split("?", 1)
+                            query_params = parse_qs(raw_qs)
+                        else:
+                            path = raw_target
                 length = 0
                 for line in head_lines[1:]:
                     name, _, value = line.partition(b":")
@@ -2096,7 +2187,9 @@ class ClaudeTelegramBot:
                     if len(segs) >= 2 and segs[0] == "tasks" and segs[1].isdigit():
                         tid = int(segs[1])
                         if method == "GET" and len(segs) == 2:
-                            task = self._find_task(tid)
+                            qs_chat_id = query_params.get("chat_id", [None])[0]
+                            req_chat_id = int(qs_chat_id) if qs_chat_id and qs_chat_id.lstrip("-").isdigit() else None
+                            task = self._find_task(tid, chat_id=req_chat_id)
                             if task is None:
                                 await self._send_http_json(writer, "404 Not Found", {"error": f"Task {tid} not found"})
                                 return
@@ -2128,6 +2221,9 @@ class ClaudeTelegramBot:
                     return
                 except KeyError as e:
                     await self._send_http_json(writer, "404 Not Found", {"error": str(e)})
+                    return
+                except PermissionError as e:
+                    await self._send_http_json(writer, "403 Forbidden", {"error": str(e)})
                     return
                 except ValueError as e:
                     await self._send_http_json(writer, "400 Bad Request", {"error": str(e)})
@@ -2213,7 +2309,9 @@ class ClaudeTelegramBot:
             await app.bot.set_my_commands([BotCommand(c, d) for c, d in commands])
             if os.environ.pop("_CLAUDE_TG_RESTARTED", None):
                 restart_cid = int(os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", "0") or self.config.chat_id)
-                await app.bot.send_message(restart_cid, "✅ Restart complete.")
+                restart_tid = normalize_thread_id(int(os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", "0") or 0))
+                kwargs = {"message_thread_id": restart_tid} if restart_tid else {}
+                await app.bot.send_message(restart_cid, "✅ Restart complete.", **kwargs)
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = asyncio.create_task(self._watch_orphan_turns())
@@ -2240,7 +2338,7 @@ class ClaudeTelegramBot:
         # Review
         app.add_handler(CommandHandler("review", self.review.cmd_review))
         app.add_handler(MessageHandler(
-            filters.Regex(r"^/review_\S+") & filters.ChatType.PRIVATE,
+            filters.Regex(r"^/review_\S+"),
             self.review.cmd_review_item,
         ))
         app.add_handler(CallbackQueryHandler(self.review.handle_callback, pattern=r"^rv:"))
@@ -2254,6 +2352,14 @@ class ClaudeTelegramBot:
         )
         # Stop button on a native draft — unknown to PTB, comes in api_kwargs
         app.add_handler(TypeHandler(Update, self.handle_stop_generation), group=1)
+
+        # Forum topic status updates (manual close/reopen in Telegram)
+        app.add_handler(
+            MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CLOSED, self.handle_forum_topic_closed)
+        )
+        app.add_handler(
+            MessageHandler(filters.StatusUpdate.FORUM_TOPIC_REOPENED, self.handle_forum_topic_reopened)
+        )
 
         # Messages (order matters: specific types before catch-all text)
         app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo))
@@ -2273,7 +2379,7 @@ class ClaudeTelegramBot:
         # т.п. перехватывают они, а /goal, /code-review, /loop, /schedule и любые
         # команды Claude Code уходят в сессию (Claude Code их разворачивает сам).
         app.add_handler(
-            MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, self.handle_text)
+            MessageHandler(filters.COMMAND, self.handle_text)
         )
         # Catch-all for video / animation / sticker / poll / etc.
         # Registered last so the specific handlers above win.

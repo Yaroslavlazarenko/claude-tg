@@ -43,8 +43,9 @@ class Config:
             os.environ.get("CLAUDE_TG_UPDATE_INTERVAL", "2.0")
         )
         self.groq_api_key: str | None = os.environ.get("GROQ_API_KEY")
-        self.trigger_port: int = int(
-            os.environ.get("CLAUDE_TG_TRIGGER_PORT", "0")
+        raw_trigger_port = os.environ.get("CLAUDE_TG_TRIGGER_PORT")
+        self.trigger_port: int = (
+            9357 if raw_trigger_port is None else int(raw_trigger_port.strip() or "0")
         )
         self.claude_update_interval: int = int(
             os.environ.get("CLAUDE_TG_CLAUDE_UPDATE_INTERVAL", "3600")

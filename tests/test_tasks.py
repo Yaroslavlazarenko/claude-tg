@@ -226,3 +226,133 @@ class TestTaskLifecycle:
         stream_gen = TelegramStream(fake_bot2, chat_id=-1005641124418, message_thread_id=1)
         await stream_gen.start()
         assert "message_thread_id" not in fake_bot2.send_message.call_args.kwargs
+
+
+class TestConfigAndOutOfBoxFixes:
+    def test_trigger_port_default_and_disable(self):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}, clear=True):
+            assert Config().trigger_port == 9357
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1", "CLAUDE_TG_TRIGGER_PORT": "0"},
+            clear=True,
+        ):
+            assert Config().trigger_port == 0
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1", "CLAUDE_TG_TRIGGER_PORT": "9999"},
+            clear=True,
+        ):
+            assert Config().trigger_port == 9999
+
+    @pytest.mark.asyncio
+    async def test_askq_other_callback_uses_thread_id(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        qid = "deadbeef"
+        qfile = bot._asking_queue_dir / f"{qid}.json"
+        qfile.write_text('{"id":"deadbeef","question":"Choose","options":["A"],"multi_select":false,"status":"pending"}')
+
+        query = SimpleNamespace(
+            data=f"askq:{qid}:other",
+            from_user=SimpleNamespace(id=964804554),
+            message=SimpleNamespace(chat_id=-1005641124418, message_thread_id=77, is_topic_message=True),
+            answer=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query)
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+
+        await bot._handle_asking_callback(update, ctx)
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+        assert task.waiting_text_for_askq == qid
+        ctx.bot.send_message.assert_awaited_once_with(
+            chat_id=-1005641124418,
+            text="✏️ Напиши свой вариант:",
+            message_thread_id=77,
+        )
+
+    @pytest.mark.asyncio
+    async def test_cmd_restart_stops_all_sessions_and_saves_thread_id(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        main = bot._get_chat(-1005641124418)
+        task = bot._get_chat(-1005641124418, thread_id=77)
+        main.runner.is_processing = True
+        main.runner.cancel = AsyncMock()
+        task.runner.is_processing = True
+        task.runner.cancel = AsyncMock()
+
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-1005641124418),
+            effective_message=SimpleNamespace(message_thread_id=77, is_topic_message=True),
+            message=SimpleNamespace(reply_text=AsyncMock(), message_thread_id=77, is_topic_message=True),
+        )
+        with patch("os.execv") as mock_execv:
+            await bot.cmd_restart(update, SimpleNamespace())
+
+        main.runner.cancel.assert_awaited_once()
+        task.runner.cancel.assert_awaited_once()
+        assert os.environ.get("_CLAUDE_TG_RESTARTED_CHAT_ID") == "-1005641124418"
+        assert os.environ.get("_CLAUDE_TG_RESTARTED_THREAD_ID") == "77"
+        mock_execv.assert_called_once()
+        os.environ.pop("_CLAUDE_TG_RESTARTED", None)
+        os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", None)
+        os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
+
+    def test_subagent_project_dir_is_dynamic(self):
+        from pathlib import Path
+        from claude_tg.subagent_stream import _project_dir
+
+        p = _project_dir("/tmp/my-project")
+        assert p == str(Path.home() / ".claude" / "projects" / "-tmp-my-project")
+        assert "/root/" not in p
+
+    @pytest.mark.asyncio
+    async def test_forum_topic_closed_reopened_and_reply_reopens(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Topic lifecycle", "Initial prompt")
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+        task.runner.stop = AsyncMock()
+
+        upd_close = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-1005641124418),
+            effective_message=SimpleNamespace(message_thread_id=77, is_topic_message=True),
+        )
+        await bot.handle_forum_topic_closed(upd_close, SimpleNamespace())
+        assert task.status == "closed"
+
+        # User manually reopens in Telegram
+        await bot.handle_forum_topic_reopened(upd_close, SimpleNamespace())
+        assert task.status == "idle"
+
+        # Close again, then user posts text in the closed topic -> reopens as working
+        await bot.handle_forum_topic_closed(upd_close, SimpleNamespace())
+        assert task.status == "closed"
+        upd_msg = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-1005641124418),
+            effective_message=SimpleNamespace(message_thread_id=77, is_topic_message=True),
+            message=SimpleNamespace(
+                text="Continue please",
+                forward_origin=None,
+                forward_from=None,
+                forward_from_chat=None,
+                forward_sender_name=None,
+                reply_text=AsyncMock(),
+            ),
+        )
+        await bot.handle_text(upd_msg, SimpleNamespace())
+        assert task.status == "working"
+
+    @pytest.mark.asyncio
+    async def test_create_task_permission_error_on_missing_rights(self, tmp_path):
+        from telegram.error import BadRequest
+
+        bot = _make_bot(tmp_path)
+        bot._app.bot.create_forum_topic = AsyncMock(
+            side_effect=BadRequest("Not enough rights to manage topics")
+        )
+        with pytest.raises(PermissionError, match="can_manage_topics"):
+            await bot.create_task("No rights", "Should fail cleanly")
+

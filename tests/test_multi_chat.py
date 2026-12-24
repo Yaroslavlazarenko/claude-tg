@@ -64,8 +64,10 @@ class TestMultiChatBot:
         c1 = bot._get_chat(690671614)
         c2 = bot._get_chat(7484850469)
         assert c1 is not c2
-        assert c1.runner.env_overrides == {"TELEGRAM_CHAT_ID": "690671614"}
-        assert c2.runner.env_overrides == {"TELEGRAM_CHAT_ID": "7484850469"}
+        assert c1.runner.env_overrides["TELEGRAM_CHAT_ID"] == "690671614"
+        assert c2.runner.env_overrides["TELEGRAM_CHAT_ID"] == "7484850469"
+        assert c1.runner.env_overrides["CLAUDE_TG_TRIGGER_PORT"] == "9357"
+        assert c2.runner.env_overrides["CLAUDE_TG_TRIGGER_PORT"] == "9357"
 
     @pytest.mark.asyncio
     async def test_routes_messages_to_per_chat_buffers_and_blocks_strangers(self, tmp_path):

@@ -12,6 +12,26 @@ from .conversation_log import ConversationLog
 mcp = MCPServer("claude-tg")
 
 
+def _thread_id_kwarg() -> dict[str, int]:
+    """Return {'message_thread_id': tid} when running inside a Forum Topic (tid > 1)."""
+    raw = (os.environ.get("TELEGRAM_THREAD_ID") or "").strip()
+    try:
+        tid = int(raw)
+    except ValueError:
+        return {}
+    return {"message_thread_id": tid} if tid > 1 else {}
+
+
+def _env_chat_id() -> int | None:
+    """Return TELEGRAM_CHAT_ID as int if configured, else None."""
+    raw = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val else None
+
+
 @mcp.tool()
 async def send_telegram_file(file_path: str, caption: str = "", temp_file: bool = True) -> str:
     """Send a file to the user via Telegram.
@@ -31,6 +51,7 @@ async def send_telegram_file(file_path: str, caption: str = "", temp_file: bool 
 
     from telegram import Bot
 
+    thread_kwargs = _thread_id_kwarg()
     ext = path.suffix.lower()
     bot = Bot(token=token)
     async with bot:
@@ -41,6 +62,7 @@ async def send_telegram_file(file_path: str, caption: str = "", temp_file: bool 
                         chat_id=int(chat_id),
                         voice=f,
                         caption=caption or None,
+                        **thread_kwargs,
                     )
                 except Exception:
                     f.seek(0)
@@ -48,12 +70,14 @@ async def send_telegram_file(file_path: str, caption: str = "", temp_file: bool 
                         chat_id=int(chat_id),
                         audio=f,
                         caption=caption or None,
+                        **thread_kwargs,
                     )
             elif ext in {".mp3", ".m4a", ".aac", ".flac", ".wav"}:
                 await bot.send_audio(
                     chat_id=int(chat_id),
                     audio=f,
                     caption=caption or None,
+                    **thread_kwargs,
                 )
             else:
                 await bot.send_document(
@@ -61,6 +85,7 @@ async def send_telegram_file(file_path: str, caption: str = "", temp_file: bool 
                     document=f,
                     filename=path.name,
                     caption=caption or None,
+                    **thread_kwargs,
                 )
 
     if temp_file:
@@ -95,8 +120,12 @@ async def _send_rich(bot, chat_id: int, markdown: str) -> bool:
     if os.environ.get("CLAUDE_TG_RICH", "1") == "0":
         return False
     try:
-        await bot.do_api_request("sendRichMessage", api_kwargs={
-            "chat_id": chat_id, "rich_message": {"markdown": markdown}})
+        api_kwargs = {
+            "chat_id": chat_id,
+            "rich_message": {"markdown": markdown},
+            **_thread_id_kwarg(),
+        }
+        await bot.do_api_request("sendRichMessage", api_kwargs=api_kwargs)
         return True
     except Exception:
         return False
@@ -125,6 +154,7 @@ async def send_telegram_message(text: str, disable_preview: bool = True) -> str:
 
     from telegram import Bot
 
+    thread_kwargs = _thread_id_kwarg()
     parts = _chunk_text(text)
     bot = Bot(token=token)
     async with bot:
@@ -135,6 +165,7 @@ async def send_telegram_message(text: str, disable_preview: bool = True) -> str:
                 chat_id=int(chat_id),
                 text=part,
                 disable_web_page_preview=disable_preview,
+                **thread_kwargs,
             )
     # Mirror the DIRECT path so get_conversation_context stays accurate.
     try:
@@ -169,7 +200,7 @@ async def send_telegram_widget(html_path: str, caption: str = "", height: int = 
     raw, packed = len(html.encode()), len(zlib.compress(html.encode(), 9))
     if raw > 32768 or packed > 4096:
         return f"Error: widget too large ({raw} B raw / {packed} B zlib; limits 32768 / 4096)"
-    body = {"chat_id": int(chat_id), "html": html}
+    body = {"chat_id": int(chat_id), "html": html, **_thread_id_kwarg()}
     for k, v in (("caption", caption), ("chat_data", chat_data), ("public_data", public_data)):
         if v:
             body[k] = v
@@ -310,12 +341,14 @@ async def ask_user_with_buttons(
     text = build_ask_text(question, options, [], multi_select)
     keyboard = build_ask_keyboard(qid, options, [], multi_select)
 
+    thread_kwargs = _thread_id_kwarg()
     bot = Bot(token=token)
     async with bot:
         await bot.send_message(
             chat_id=int(chat_id),
             text=text,
             reply_markup=keyboard,
+            **thread_kwargs,
         )
 
     # Poll for answer
@@ -368,9 +401,12 @@ def _task_api_request_sync(method: str, path: str, payload: dict | None = None, 
 @mcp.tool()
 async def create_task(title: str, prompt: str, work_dir: str = "") -> str:
     """Create a new parallel Task (Telegram forum topic with its own Claude Code session) and start it immediately."""
-    payload = {"title": title, "prompt": prompt}
+    payload: dict = {"title": title, "prompt": prompt}
     if work_dir:
         payload["work_dir"] = work_dir
+    cid = _env_chat_id()
+    if cid and cid < 0:
+        payload["chat_id"] = cid
     return await asyncio.to_thread(_task_api_request_sync, "POST", "/tasks", payload)
 
 
@@ -383,17 +419,23 @@ async def list_tasks() -> str:
 @mcp.tool()
 async def get_task_status(thread_id: int) -> str:
     """Read live progress and recent events of a running or idle Task by its thread_id."""
-    return await asyncio.to_thread(_task_api_request_sync, "GET", f"/tasks/{int(thread_id)}")
+    cid = _env_chat_id()
+    path = f"/tasks/{int(thread_id)}?chat_id={cid}" if cid else f"/tasks/{int(thread_id)}"
+    return await asyncio.to_thread(_task_api_request_sync, "GET", path)
 
 
 @mcp.tool()
 async def message_task(thread_id: int, message: str) -> str:
     """Send a follow-up message or instruction into an existing Task (forum topic)."""
+    payload: dict = {"message": message}
+    cid = _env_chat_id()
+    if cid:
+        payload["chat_id"] = cid
     return await asyncio.to_thread(
         _task_api_request_sync,
         "POST",
         f"/tasks/{int(thread_id)}/message",
-        {"message": message},
+        payload,
     )
 
 
@@ -406,18 +448,26 @@ async def set_task_status(status: str, summary: str = "", thread_id: int = 0) ->
     tid = int(thread_id) if thread_id else int(os.environ.get("TELEGRAM_THREAD_ID", "0") or "0")
     if tid <= 1:
         return json.dumps({"error": "thread_id is required when called outside a Task topic"}, ensure_ascii=False)
+    payload: dict = {"status": status, "summary": summary}
+    cid = _env_chat_id()
+    if cid:
+        payload["chat_id"] = cid
     return await asyncio.to_thread(
         _task_api_request_sync,
         "POST",
         f"/tasks/{tid}/status",
-        {"status": status, "summary": summary},
+        payload,
     )
 
 
 @mcp.tool()
 async def close_task(thread_id: int) -> str:
     """Stop a Task's Claude Code session and close/archive its Telegram forum topic."""
-    return await asyncio.to_thread(_task_api_request_sync, "POST", f"/tasks/{int(thread_id)}/close", {})
+    payload: dict = {}
+    cid = _env_chat_id()
+    if cid:
+        payload["chat_id"] = cid
+    return await asyncio.to_thread(_task_api_request_sync, "POST", f"/tasks/{int(thread_id)}/close", payload)
 
 
 def main():
