@@ -1970,43 +1970,46 @@ class ClaudeTelegramBot:
         # arriving during _check_session_timeout() or stream.start() are injected
         # instead of spawning a concurrent _process_buffer()
         chat.runner.is_processing = True
-
-        await self._check_session_timeout(chat=chat, keep=photos + docs)
-        # Re-assert: _check_session_timeout may call stop() which clears the flag
-        chat.runner.is_processing = True
-        self._touch_activity(chat=chat)
-        chat.turn_started = time.time()
-        chat.turn_last_event = chat.turn_started
-        self._write_turn_state(force=True, chat=chat)
-
-        # Sync from message bus: inject messages Claude hasn't seen (main chats only)
-        if not chat.is_task:
-            bus_context = self._get_unseen_bus_messages(chat_id=chat.chat_id)
-            if bus_context:
-                text = bus_context + "\n\n" + text
-
-        chat.last_prompt = text
-        chat.status = "working"
-        chat.status_note = ""
-        chat.current_activity = "thinking…"
-        chat.record_event("USER", text[:160])
-        if chat.is_task:
-            await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
-
-        prompt = self.media.build_prompt(text, photos, docs)
-        files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-        if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
-            self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
-
-        stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
-        chat.stream = stream
-        self._upsert_restart_resume_entry(chat)
-        await stream.start()
-        self._upsert_restart_resume_entry(chat)
-        chat.turn_replies = []
+        stream = None
+        stream_started = False
         got_result = False
 
         try:
+            await self._check_session_timeout(chat=chat, keep=photos + docs)
+            # Re-assert: _check_session_timeout may call stop() which clears the flag
+            chat.runner.is_processing = True
+            self._touch_activity(chat=chat)
+            chat.turn_started = time.time()
+            chat.turn_last_event = chat.turn_started
+            self._write_turn_state(force=True, chat=chat)
+
+            # Sync from message bus: inject messages Claude hasn't seen (main chats only)
+            if not chat.is_task:
+                bus_context = self._get_unseen_bus_messages(chat_id=chat.chat_id)
+                if bus_context:
+                    text = bus_context + "\n\n" + text
+
+            chat.last_prompt = text
+            chat.status = "working"
+            chat.status_note = ""
+            chat.current_activity = "thinking…"
+            chat.record_event("USER", text[:160])
+            if chat.is_task:
+                await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
+
+            prompt = self.media.build_prompt(text, photos, docs)
+            files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
+            if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
+                self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
+
+            stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
+            chat.stream = stream
+            self._upsert_restart_resume_entry(chat)
+            await stream.start()
+            stream_started = True
+            self._upsert_restart_resume_entry(chat)
+            chat.turn_replies = []
+
             got_result = await self._stream_turn(chat.runner.run(prompt), stream, chat=chat)
             if not got_result:
                 await stream.finalize()
@@ -2017,29 +2020,37 @@ class ClaudeTelegramBot:
         except Exception as e:
             logger.exception("Error running Claude (chat=%s, thread=%s)", chat.chat_id, chat.thread_id)
             chat.record_event("ERROR", str(e)[:200])
-            try:
-                await stream.finalize(footer=f"❌ Error: {str(e)[:200]}")
-            except Exception:
+            finalized = False
+            if stream is not None and stream_started:
+                try:
+                    await stream.finalize(footer=f"❌ Error: {str(e)[:200]}")
+                    finalized = True
+                except Exception:
+                    pass
+            if not finalized:
                 kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
-                await context.bot.send_message(
-                    chat.chat_id, f"❌ Error: {str(e)[:4000]}", **kwargs
-                )
+                try:
+                    await context.bot.send_message(
+                        chat.chat_id, f"❌ Error: {str(e)[:4000]}", **kwargs
+                    )
+                except Exception as send_err:
+                    logger.warning("Failed to send error message to Telegram (chat=%s): %s", chat.chat_id, send_err)
         finally:
             self._write_receipt(ok=got_result, chat=chat)
             chat.runner.is_processing = False
+            chat.stream = None
             if not self._shutting_down:
                 chat.resume_attempts = 0
                 self._remove_restart_resume_entry(chat)
             if chat.status not in ("closed", "needs_input"):
                 chat.status = "done" if (chat.is_task and got_result) else "idle"
             chat.current_activity = ""
+            self._write_turn_state(force=True, chat=chat)
             if chat.is_task:
                 await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
                 self._save_tasks_state()
                 if got_result and chat.last_reply.strip() and chat.status == "done":
                     await self._notify_main_chat_task_done(context, chat)
-            self._write_turn_state(force=True, chat=chat)
-            chat.stream = None
             # Process messages that arrived but weren't injected
             if not self._shutting_down and (chat.buffer or chat.buffer_photos or chat.buffer_docs):
                 ctx = chat.pending_context or context
@@ -2826,6 +2837,10 @@ class ClaudeTelegramBot:
         app = (
             Application.builder()
             .token(self.config.bot_token)
+            .connect_timeout(15.0)
+            .read_timeout(20.0)
+            .write_timeout(20.0)
+            .pool_timeout(15.0)
             .post_init(_post_init)
             .post_stop(_post_stop)
             .post_shutdown(_post_shutdown)

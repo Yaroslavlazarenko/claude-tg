@@ -145,6 +145,34 @@ class TestRestartResumePersistence:
         assert saved[0]["resume_attempts"] == 1
 
     @pytest.mark.asyncio
+    async def test_process_buffer_resets_state_when_stream_start_fails(self, tmp_path):
+        from telegram.error import TimedOut
+
+        bot = _make_bot(tmp_path)
+        main_chat = bot._get_chat(-1005641124418)
+        main_chat.buffer.append("что там")
+
+        failing_stream = _FakeStream(message_id=999)
+
+        async def boom_start():
+            raise TimedOut("Timed out")
+
+        failing_stream.start = boom_start
+        bot._new_stream = lambda *a, **kw: failing_stream
+        bot._app.bot.send_message = AsyncMock(side_effect=TimedOut("Still timed out"))
+
+        ctx = SimpleNamespace(bot=bot._app.bot)
+        await bot._process_buffer(ctx, main_chat)
+
+        assert main_chat.runner.is_processing is False
+        assert main_chat.stream is None
+        assert main_chat.status == "idle"
+        assert main_chat.current_activity == ""
+        assert not bot._restart_resume_path.exists()
+        turn_state = json.loads((tmp_path / "data" / "turn.json").read_text(encoding="utf-8"))
+        assert turn_state["is_processing"] is False
+
+    @pytest.mark.asyncio
     async def test_save_and_mark_restarting_sessions_strips_cancel_button(self, tmp_path):
         bot = _make_bot(tmp_path)
         task = bot._get_chat(-1005641124418, thread_id=77)
