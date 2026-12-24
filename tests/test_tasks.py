@@ -608,3 +608,325 @@ class TestPrivateChatTopics:
         assert _extract_thread_id(msg_general, 964804554) is None
 
 
+class TestCloseTaskCleanupAndContracts:
+    @pytest.mark.asyncio
+    async def test_close_task_cleans_buffers_timers_stream_resume_and_turn_state(self, tmp_path):
+        import asyncio
+        import json
+
+        bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Active task", "Work")
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+
+        # Simulate active turn, pending timers, buffers, and restart_resume entry
+        debounce = asyncio.create_task(asyncio.sleep(60))
+        inject = asyncio.create_task(asyncio.sleep(60))
+        task.debounce_task = debounce
+        task.inject_task = inject
+        task.buffer.append("stale prompt")
+        task.buffer_photos.append("/tmp/p.jpg")
+        task.buffer_docs.append("/tmp/d.pdf")
+        task.buffer_triggers.append("trig-1")
+        task.pending_injections = 2
+        task.pending_context = SimpleNamespace(bot=bot._app.bot)
+        task.current_activity = "Bash(pytest)"
+        task.resume_attempts = 2
+        task.turn_started = 100.0
+        task.turn_last_event = 110.0
+        task.last_prompt = "secret long prompt"
+        task.last_reply = "secret long reply"
+        task.session_cost = 1.23456
+        task.runner.session_id = "sid-77"
+        task.runner.is_processing = True
+        task.record_event("TOOL", "Bash(long output)")
+
+        bot._upsert_restart_resume_entry(task, last_tool_summary="Bash(pytest)")
+        # Also keep an unrelated entry in restart_resume.json
+        main_chat = bot._get_chat(-1005641124418)
+        bot._upsert_restart_resume_entry(main_chat, last_tool_summary="Read(x)")
+
+        call_order: list[str] = []
+
+        async def _finalize(*, footer="", cancelled=False):
+            call_order.append(f"finalize:{cancelled}")
+
+        async def _cancel():
+            call_order.append("cancel")
+            task.runner.is_processing = False
+
+        task.stream = SimpleNamespace(finalize=AsyncMock(side_effect=_finalize))
+        task.runner.cancel = AsyncMock(side_effect=_cancel)
+
+        closed = await bot.close_task(77, chat_id=-1005641124418)
+
+        assert call_order == ["finalize:True", "cancel"]
+        assert task.stream is None
+        assert debounce.cancelled()
+        assert inject.cancelled()
+        assert task.debounce_task is None
+        assert task.inject_task is None
+        assert task.buffer == []
+        assert task.buffer_photos == []
+        assert task.buffer_docs == []
+        assert task.buffer_triggers == []
+        assert task.pending_injections == 0
+        assert task.pending_context is None
+        assert task.status == "closed"
+        assert task.current_activity == ""
+        assert task.resume_attempts == 0
+        assert task.turn_started == 0.0
+        assert task.turn_last_event == 0.0
+
+        # Only the task's entry was removed from restart_resume.json
+        entries = json.loads(bot._restart_resume_path.read_text(encoding="utf-8"))
+        assert len(entries) == 1
+        assert entries[0]["thread_id"] is None
+
+        # Turn state file was flushed
+        turn_state = json.loads(bot._turn_state_path.read_text(encoding="utf-8"))
+        assert turn_state["is_processing"] is False
+        assert turn_state["turn_started"] == 0.0
+        assert turn_state["last_event"] == 0.0
+
+        # Slim default response
+        assert closed == {
+            "chat_id": -1005641124418,
+            "thread_id": 77,
+            "title": "Active task",
+            "status": "closed",
+            "topic_deleted": False,
+            "session_id": "sid-77",
+            "session_cost_usd": 1.2346,
+            "topic_link": "https://t.me/c/5641124418/77",
+        }
+        assert "recent_events" not in closed
+        assert "last_prompt" not in closed
+        assert "last_reply" not in closed
+        assert "already_closed" not in closed
+
+    @pytest.mark.asyncio
+    async def test_close_task_include_events_and_omits_link_when_deleted(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._bot_username = "my_bot"
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="my_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=True,
+            )
+        )
+        await bot.create_task("DM delete", "Work")
+        task = bot._find_task(77, chat_id=964804554)
+        task.last_prompt = "prompt text"
+        task.last_reply = "reply text"
+        task.record_event("TOOL", "Read(a.py)")
+
+        closed_slim = await bot.close_task(77, chat_id=964804554)
+        assert closed_slim["topic_deleted"] is True
+        assert "topic_link" not in closed_slim
+        assert "recent_events" not in closed_slim
+        assert "last_prompt" not in closed_slim
+        assert "last_reply" not in closed_slim
+
+        # Second call with include_events=True returns full dict without topic_link and without re-deleting
+        bot._app.bot.delete_forum_topic.reset_mock()
+        bot._app.bot.edit_forum_topic.reset_mock()
+        closed_full = await bot.close_task(77, chat_id=964804554, include_events=True)
+        assert closed_full["already_closed"] is True
+        assert closed_full["topic_deleted"] is True
+        assert "topic_link" not in closed_full
+        assert closed_full["last_prompt"] == "prompt text"
+        assert closed_full["last_reply"] == "reply text"
+        assert any("Read(a.py)" in ev for ev in closed_full["recent_events"])
+        bot._app.bot.delete_forum_topic.assert_not_awaited()
+        bot._app.bot.edit_forum_topic.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_close_task_idempotent_and_explicit_delete_on_closed_task(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._bot_username = "my_bot"
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="my_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=True,
+            )
+        )
+        await bot.create_task("Keep then delete")
+        task = bot._find_task(77, chat_id=964804554)
+
+        first = await bot.close_task(77, chat_id=964804554, delete=False)
+        assert first["topic_deleted"] is False
+        assert first["topic_link"] == "https://t.me/my_bot/77"
+        assert "already_closed" not in first
+        closed_events_count = sum(1 for ev in task.recent_events if "CLOSED:" in ev)
+        assert closed_events_count == 1
+
+        bot._app.bot.edit_forum_topic.reset_mock()
+        bot._app.bot.close_forum_topic.reset_mock()
+        bot._app.bot.delete_forum_topic.reset_mock()
+        task.runner.stop = AsyncMock()
+
+        # Repeated close without explicit delete=True is a no-op on TG API and state
+        second = await bot.close_task(77, chat_id=964804554)
+        assert second["already_closed"] is True
+        assert second["topic_deleted"] is False
+        assert second["topic_link"] == "https://t.me/my_bot/77"
+        bot._app.bot.edit_forum_topic.assert_not_awaited()
+        bot._app.bot.close_forum_topic.assert_not_awaited()
+        bot._app.bot.delete_forum_topic.assert_not_awaited()
+        task.runner.stop.assert_not_awaited()
+        assert sum(1 for ev in task.recent_events if "CLOSED:" in ev) == 1
+
+        # Explicit delete=True on already-closed non-deleted task deletes the topic
+        third = await bot.close_task(77, chat_id=964804554, delete=True)
+        assert third["already_closed"] is True
+        assert third["topic_deleted"] is True
+        assert "topic_link" not in third
+        bot._app.bot.delete_forum_topic.assert_awaited_once_with(
+            chat_id=964804554,
+            message_thread_id=77,
+        )
+
+    @pytest.mark.asyncio
+    async def test_handle_forum_topic_closed_uses_same_cleanup(self, tmp_path):
+        import asyncio
+
+        bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Manual close")
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+
+        debounce = asyncio.create_task(asyncio.sleep(60))
+        task.debounce_task = debounce
+        task.buffer.append("pending")
+        task.buffer_triggers.append("trig-2")
+        task.pending_injections = 1
+        task.resume_attempts = 1
+        task.turn_started = 50.0
+        task.turn_last_event = 55.0
+        task.runner.is_processing = True
+        bot._upsert_restart_resume_entry(task, last_tool_summary="Grep(foo)")
+
+        order: list[str] = []
+
+        async def _finalize(*, footer="", cancelled=False):
+            order.append(f"finalize:{cancelled}")
+
+        async def _cancel():
+            order.append("cancel")
+            task.runner.is_processing = False
+
+        task.stream = SimpleNamespace(finalize=AsyncMock(side_effect=_finalize))
+        task.runner.cancel = AsyncMock(side_effect=_cancel)
+
+        upd_close = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-1005641124418),
+            effective_message=SimpleNamespace(message_thread_id=77, is_topic_message=True),
+        )
+        await bot.handle_forum_topic_closed(upd_close, SimpleNamespace())
+
+        assert order == ["finalize:True", "cancel"]
+        assert debounce.cancelled()
+        assert task.buffer == []
+        assert task.buffer_triggers == []
+        assert task.pending_injections == 0
+        assert task.resume_attempts == 0
+        assert task.turn_started == 0.0
+        assert task.turn_last_event == 0.0
+        assert task.status == "closed"
+        assert not bot._restart_resume_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_close_task_prunes_old_closed_tasks(self, tmp_path):
+        import json
+        from claude_tg.bot import _MAX_CLOSED_TASKS
+
+        bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
+        # Add one active task and more closed tasks than _MAX_CLOSED_TASKS
+        active = bot._get_chat(-1005641124418, thread_id=100)
+        active.status = "idle"
+        active.last_activity = 1.0
+
+        total_closed = _MAX_CLOSED_TASKS + 10
+        for i in range(total_closed):
+            tid = 200 + i
+            t = bot._get_chat(-1005641124418, thread_id=tid)
+            t.status = "closed"
+            t.last_activity = 1000.0 + i
+        bot._save_tasks_state()
+
+        # Active task is preserved; only the most recent _MAX_CLOSED_TASKS closed tasks remain
+        assert ( -1005641124418, 100 ) in bot._tasks
+        closed_tids = sorted(
+            tid for (_, tid), t in bot._tasks.items() if t.status == "closed"
+        )
+        assert len(closed_tids) == _MAX_CLOSED_TASKS
+        assert closed_tids[0] == 210
+        assert closed_tids[-1] == 200 + total_closed - 1
+
+        saved = json.loads(bot._tasks_state_path.read_text(encoding="utf-8"))
+        assert len(saved) == 1 + _MAX_CLOSED_TASKS
+
+    @pytest.mark.asyncio
+    async def test_http_close_endpoint_supports_include_events(self, tmp_path):
+        import asyncio
+        import json
+        import socket
+
+        bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("HTTP close", "Run")
+        task = bot._find_task(77, chat_id=-1005641124418)
+        task.record_event("TOOL", "Bash(ok)")
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        captured = []
+        real_start_server = asyncio.start_server
+
+        async def _capture_start_server(*args, **kwargs):
+            srv = await real_start_server(*args, **kwargs)
+            captured.append(srv)
+            return srv
+
+        with patch("claude_tg.bot.asyncio.start_server", side_effect=_capture_start_server):
+            await bot._start_trigger_server(port)
+        server = captured[0]
+        try:
+            async def _post_close(body_dict: dict) -> dict:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                raw = json.dumps(body_dict).encode("utf-8")
+                req = (
+                    f"POST /tasks/77/close HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(raw)}\r\n\r\n"
+                ).encode("ascii") + raw
+                writer.write(req)
+                await writer.drain()
+                resp = await reader.read()
+                writer.close()
+                await writer.wait_closed()
+                _, body = resp.split(b"\r\n\r\n", 1)
+                return json.loads(body.decode("utf-8"))
+
+            slim = await _post_close({"chat_id": -1005641124418})
+            assert slim["status"] == "closed"
+            assert "recent_events" not in slim
+
+            full = await _post_close({"chat_id": -1005641124418, "include_events": True})
+            assert full["already_closed"] is True
+            assert any("Bash(ok)" in ev for ev in full["recent_events"])
+        finally:
+            server.close()
+            await server.wait_closed()
+
+

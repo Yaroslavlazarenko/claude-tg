@@ -41,6 +41,7 @@ from .subagent_stream import SubagentStreamer
 from .conversation_log import ConversationLog
 from .review import ReviewHandler
 from .updater import apply_update, check_for_update
+from .mcp_sync import reap_stale_or_idle_sessions
 
 def _resolve_turn_state_path(work_dir: str) -> Path:
     """Resolve turn-state JSON path: env override, writable /run/claude-tg, else {work_dir}/data/turn.json."""
@@ -257,6 +258,7 @@ _TASK_STATUS_ICONS = {
 }
 _VALID_TASK_STATUSES = {"working", "needs_input", "done", "idle", "closed"}
 _TASK_EVENT_MAX_CHARS = 8000
+_MAX_CLOSED_TASKS = 50
 _RESTART_RESUME_MAX_AGE_SECONDS = 15 * 60
 _RESTART_RESUME_MAX_ATTEMPTS = 2
 _RESTART_RESUME_DELAY_SECONDS = 1.5
@@ -302,6 +304,7 @@ class _ChatSession:
         self.work_dir: str = work_dir or config.work_dir
         self.status: str = "idle"  # idle | working | needs_input | done | closed
         self.status_note: str = ""
+        self.topic_deleted: bool = False
         self.last_topic_title: str = ""
         self.current_activity: str = ""
         self.last_prompt: str = ""
@@ -409,6 +412,7 @@ class ClaudeTelegramBot:
         self._app: Application | None = None
         self._orphan_watcher: asyncio.Task | None = None
         self._claude_updater_task: asyncio.Task | None = None
+        self._stale_session_watcher: asyncio.Task | None = None
         self._restart_resume_task: asyncio.Task | None = None
         self._shutting_down: bool = False
         self._bot_username: str = ""
@@ -543,18 +547,42 @@ class ClaudeTelegramBot:
                     saved_status = "idle"
                 session.status = saved_status
                 session.status_note = str(item.get("status_note") or "")
+                session.topic_deleted = bool(item.get("topic_deleted", False))
                 session.last_prompt = str(item.get("last_prompt") or "")
                 session.last_reply = str(item.get("last_reply") or "")
                 session.last_activity = float(item.get("last_activity") or time.time())
                 self._tasks[(cid, tid)] = session
             except Exception as e:
                 logger.warning("Skipping invalid task state entry %r: %s", item, e)
+        self._prune_closed_tasks()
+
+    def _prune_closed_tasks(self, max_closed: int = _MAX_CLOSED_TASKS) -> int:
+        """Keep at most max_closed most recent closed tasks in memory."""
+        if max_closed < 0:
+            return 0
+        closed_items = [
+            (idx, key, task)
+            for idx, (key, task) in enumerate(self._tasks.items())
+            if task.status == "closed"
+            and not task.runner.is_processing
+            and task.debounce_task is None
+            and task.inject_task is None
+        ]
+        if len(closed_items) <= max_closed:
+            return 0
+        closed_items.sort(key=lambda item: (item[2].last_activity, item[0]), reverse=True)
+        to_remove = closed_items[max_closed:]
+        for _, key, _ in to_remove:
+            self._tasks.pop(key, None)
+        return len(to_remove)
 
     def _save_tasks_state(self) -> None:
         try:
+            self._prune_closed_tasks()
             self._tasks_state_path.parent.mkdir(parents=True, exist_ok=True)
-            data = [
-                {
+            data = []
+            for t in self._tasks.values():
+                entry = {
                     "chat_id": t.chat_id,
                     "thread_id": t.thread_id,
                     "title": t.title,
@@ -565,8 +593,9 @@ class ClaudeTelegramBot:
                     "last_reply": t.last_reply[:1000],
                     "last_activity": t.last_activity,
                 }
-                for t in self._tasks.values()
-            ]
+                if t.topic_deleted:
+                    entry["topic_deleted"] = True
+                data.append(entry)
             tmp = self._tasks_state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self._tasks_state_path)
@@ -1570,6 +1599,7 @@ class ClaudeTelegramBot:
         if chat.is_task and chat.status == "closed":
             chat.status = "working"
             chat.status_note = ""
+            chat.topic_deleted = False
             chat.record_event("REOPENED", "user posted in closed topic")
             self._save_tasks_state()
         chat.buffer.append(text)
@@ -2238,6 +2268,23 @@ class ClaudeTelegramBot:
                 logger.exception("claude-agent-sdk auto-updater error")
             await asyncio.sleep(next_sleep)
 
+    async def _watch_stale_sessions(self, interval: float = 60.0):
+        """Периодически останавливает idle-сессии со stale MCP или истёкшим idle TTL."""
+        while not self._shutting_down:
+            try:
+                await asyncio.sleep(interval)
+                if self._shutting_down:
+                    break
+                await reap_stale_or_idle_sessions(
+                    self._all_sessions(),
+                    idle_ttl=self.config.idle_reap_seconds,
+                    stale_grace=30.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Stale/idle session reaper error")
+
     # --- Forum Topic Tasks (Claude Duet-style) ---
 
     async def _refresh_bot_topic_info(self, bot=None, *, force: bool = False) -> None:
@@ -2597,22 +2644,135 @@ class ClaudeTelegramBot:
         await self._schedule_debounce(ctx, task)
         return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
+    async def _finalize_closed_task(
+        self,
+        task: _ChatSession,
+        *,
+        event_detail: str = "",
+        always_stop: bool = False,
+        save: bool = True,
+    ) -> None:
+        """Cancel pending timers/buffers, finalize stream, stop runner, and reset task state."""
+        current = asyncio.current_task()
+        for attr in ("debounce_task", "inject_task"):
+            pending = getattr(task, attr, None)
+            if pending is not None:
+                setattr(task, attr, None)
+                if pending is not current and not pending.done():
+                    pending.cancel()
+                    try:
+                        await pending
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as e:
+                        logger.debug("Error awaiting cancelled %s for task %s: %s", attr, task.thread_id, e)
+
+        task.buffer.clear()
+        task.buffer_photos.clear()
+        task.buffer_docs.clear()
+        task.buffer_triggers.clear()
+        task.pending_injections = 0
+        task.pending_context = None
+
+        if task.stream is not None:
+            stream = task.stream
+            task.stream = None
+            try:
+                await stream.finalize(cancelled=True)
+            except Exception as e:
+                logger.debug("Failed to finalize stream on close for task %s: %s", task.thread_id, e)
+
+        if task.runner.is_processing:
+            await task.runner.cancel()
+        elif always_stop or task.runner.process_alive:
+            await task.runner.stop()
+
+        task.status = "closed"
+        task.current_activity = ""
+        task.resume_attempts = 0
+        task.turn_started = 0.0
+        task.turn_last_event = 0.0
+        self._remove_restart_resume_entry(task)
+        self._write_turn_state(force=True, chat=task)
+        if event_detail:
+            task.record_event("CLOSED", event_detail)
+        if save:
+            self._save_tasks_state()
+
+    def _build_closed_task_response(
+        self,
+        task: _ChatSession,
+        *,
+        topic_deleted: bool,
+        already_closed: bool = False,
+        include_events: bool = False,
+    ) -> dict:
+        if include_events:
+            result = task.to_status_dict(include_events=True, bot_username=self._bot_username)
+            if topic_deleted:
+                result.pop("topic_link", None)
+            result["topic_deleted"] = topic_deleted
+            if already_closed:
+                result["already_closed"] = True
+            return result
+
+        result = {
+            "chat_id": task.chat_id,
+            "thread_id": task.thread_id,
+            "title": task.title or (f"Task {task.thread_id}" if task.thread_id else "Main"),
+            "status": task.status,
+            "topic_deleted": topic_deleted,
+            "session_id": task.runner.session_id,
+            "session_cost_usd": round(task.session_cost, 4),
+        }
+        if already_closed:
+            result["already_closed"] = True
+        if not topic_deleted:
+            link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
+            if link:
+                result["topic_link"] = link
+        return result
+
     async def close_task(
         self,
         thread_id: int,
         *,
         chat_id: int | None = None,
         delete: bool | None = None,
+        include_events: bool = False,
     ) -> dict:
         task = self._find_task(thread_id, chat_id=chat_id)
         if task is None:
             raise KeyError(f"Task {thread_id} not found")
-        if task.runner.is_processing:
-            await task.runner.cancel()
-        else:
-            await task.runner.stop()
-        task.status = "closed"
-        task.current_activity = ""
+        if task.status == "closed":
+            deleted = bool(task.topic_deleted)
+            if (
+                delete is True
+                and not deleted
+                and self._app
+                and task.thread_id
+                and hasattr(self._app.bot, "delete_forum_topic")
+            ):
+                try:
+                    await self._app.bot.delete_forum_topic(
+                        chat_id=task.chat_id,
+                        message_thread_id=task.thread_id,
+                    )
+                    deleted = True
+                    task.topic_deleted = True
+                    task.record_event("CLOSED", "by main chat (deleted)")
+                    self._save_tasks_state()
+                except Exception as e:
+                    logger.warning("delete_forum_topic failed for %s: %s", task.thread_id, e)
+            return self._build_closed_task_response(
+                task,
+                topic_deleted=deleted,
+                already_closed=True,
+                include_events=include_events,
+            )
+
+        await self._finalize_closed_task(task, always_stop=True, save=False)
+
         should_delete = (task.chat_id > 0) if delete is None else bool(delete)
         deleted = False
         if self._app and task.thread_id:
@@ -2646,11 +2806,15 @@ class ClaudeTelegramBot:
                         task.last_topic_title = desired
                     except Exception as e:
                         logger.debug("edit_forum_topic (closed) failed for %s: %s", task.thread_id, e)
+        task.topic_deleted = deleted
         task.record_event("CLOSED", "by main chat (deleted)" if deleted else "by main chat")
         self._save_tasks_state()
-        result = task.to_status_dict(include_events=True, bot_username=self._bot_username)
-        result["topic_deleted"] = deleted
-        return result
+        return self._build_closed_task_response(
+            task,
+            topic_deleted=deleted,
+            already_closed=False,
+            include_events=include_events,
+        )
 
     def list_tasks_data(self, include_closed: bool = False) -> list[dict]:
         tasks = sorted(
@@ -2673,16 +2837,15 @@ class ClaudeTelegramBot:
         if not tid:
             return
         task = self._find_task(tid, chat_id=update.effective_chat.id)
-        if task is None:
+        if task is None or task.status == "closed":
             return
-        if task.runner.is_processing:
-            await task.runner.cancel()
-        elif task.runner.process_alive:
-            await task.runner.stop()
-        task.status = "closed"
-        task.current_activity = ""
-        task.record_event("CLOSED", "manually in Telegram")
-        self._save_tasks_state()
+        task.topic_deleted = False
+        await self._finalize_closed_task(
+            task,
+            event_detail="manually in Telegram",
+            always_stop=False,
+            save=True,
+        )
 
     async def handle_forum_topic_reopened(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Sync tasks.json when a user manually reopens a forum topic."""
@@ -2697,6 +2860,7 @@ class ClaudeTelegramBot:
             return
         if task.status == "closed":
             task.status = "idle"
+            task.topic_deleted = False
             task.record_event("REOPENED", "manually in Telegram")
             self._save_tasks_state()
 
@@ -2824,6 +2988,7 @@ class ClaudeTelegramBot:
                                 tid,
                                 chat_id=payload.get("chat_id"),
                                 delete=delete_opt,
+                                include_events=bool(payload.get("include_events", False)),
                             )
                             await self._send_http_json(writer, "200 OK", task)
                             return
@@ -2929,6 +3094,7 @@ class ClaudeTelegramBot:
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = asyncio.create_task(self._watch_orphan_turns())
+            self._stale_session_watcher = asyncio.create_task(self._watch_stale_sessions())
             if self.config.claude_update_interval > 0:
                 self._claude_updater_task = asyncio.create_task(self._watch_claude_updates())
 
@@ -2937,6 +3103,12 @@ class ClaudeTelegramBot:
 
         async def _post_shutdown(app: Application):
             await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=False)
+            if self._stale_session_watcher and not self._stale_session_watcher.done():
+                self._stale_session_watcher.cancel()
+                try:
+                    await self._stale_session_watcher
+                except asyncio.CancelledError:
+                    pass
 
         app = (
             Application.builder()

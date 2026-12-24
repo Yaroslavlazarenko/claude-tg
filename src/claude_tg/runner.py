@@ -26,6 +26,7 @@ from claude_agent_sdk import (
 )
 
 from .header_proxy import HeaderCaptureProxy
+from .mcp_sync import compute_mcp_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +449,7 @@ class ClaudeRunner:
         self._header_proxy: HeaderCaptureProxy | None = None
         self._start_lock: asyncio.Lock = asyncio.Lock()
         self._stderr_lines: deque[str] = deque(maxlen=50)
+        self._mcp_fingerprint: str = ""
 
     def _on_stderr_line(self, line: str) -> None:
         cleaned = (line or "").strip()
@@ -466,6 +468,18 @@ class ClaudeRunner:
     def process_alive(self) -> bool:
         """True if the SDK client is connected."""
         return self._connected and self._client is not None
+
+    @property
+    def mcp_fingerprint(self) -> str:
+        """SHA-256 fingerprint of claude-tg-mcp captured when the client started."""
+        return self._mcp_fingerprint
+
+    def is_mcp_stale(self, current: str | None = None) -> bool:
+        """True if the live client was spawned with an outdated claude-tg-mcp fingerprint."""
+        if not self.process_alive or not self._mcp_fingerprint:
+            return False
+        target = current if current is not None else compute_mcp_fingerprint().digest
+        return bool(target) and target != self._mcp_fingerprint
 
     def _load_persisted_session(self) -> str | None:
         if not self.session_state_path or not self.session_state_path.exists():
@@ -509,13 +523,27 @@ class ClaudeRunner:
         self._clear_persisted_session()
 
     async def _ensure_process(self):
-        """Start and connect ClaudeSDKClient if not already running."""
+        """Start and connect ClaudeSDKClient if not running or MCP server code changed."""
+        current_fp = ""
         if self.process_alive and self._client is not None:
-            return
+            if not self._mcp_fingerprint or self.has_pending_events():
+                return
+            current_fp = compute_mcp_fingerprint().digest
+            if not self.is_mcp_stale(current_fp):
+                return
 
         async with self._start_lock:
             if self.process_alive and self._client is not None:
-                return
+                if not self._mcp_fingerprint or self.has_pending_events():
+                    return
+                if not current_fp:
+                    current_fp = compute_mcp_fingerprint().digest
+                if not self.is_mcp_stale(current_fp):
+                    return
+                logger.info(
+                    "claude-tg-mcp changed on disk; restarting Claude SDK client to refresh schemas (resume=%s)",
+                    self.session_id or "new",
+                )
             await self._spawn_process()
 
     async def _build_options(self) -> ClaudeAgentOptions:
@@ -604,6 +632,7 @@ class ClaudeRunner:
                 pass
             self._client = None
             self._connected = False
+            self._mcp_fingerprint = ""
 
         # Clear stale queue items and stderr buffer from previous process
         while not self._event_queue.empty():
@@ -614,10 +643,14 @@ class ClaudeRunner:
         self._stderr_lines.clear()
 
         options = await self._build_options()
+        # Capture fingerprint before connect() so concurrent updates during startup
+        # are detected on the next turn rather than silently masked.
+        spawn_fingerprint = compute_mcp_fingerprint().digest
         client = ClaudeSDKClient(options=options)
         await client.connect()
         self._client = client
         self._connected = True
+        self._mcp_fingerprint = spawn_fingerprint
         logger.info(
             "Started Claude SDK client (resume=%s, fork_session=%s)",
             self.session_id or "new",
@@ -832,6 +865,7 @@ class ClaudeRunner:
             self.is_processing = False
             self._connected = False
             self._client = None
+            self._mcp_fingerprint = ""
 
     async def stop(self) -> None:
         """Gracefully disconnect the SDK client."""
@@ -839,6 +873,7 @@ class ClaudeRunner:
             if self._header_proxy:
                 self._header_proxy.clear()
             self._client = None
+            self._mcp_fingerprint = ""
             return
         client = self._client
         try:
@@ -853,3 +888,4 @@ class ClaudeRunner:
             self.is_processing = False
             self._connected = False
             self._client = None
+            self._mcp_fingerprint = ""

@@ -53,6 +53,9 @@ class Config:
         self.claude_update_notify: bool = (
             os.environ.get("CLAUDE_TG_CLAUDE_UPDATE_NOTIFY", "1") == "1"
         )
+        self.idle_reap_seconds: int = int(
+            os.environ.get("CLAUDE_TG_IDLE_REAP_SECONDS", "1800")
+        )
         raw_tool_mode = (os.environ.get("CLAUDE_TG_TOOL_MODE") or "").strip().lower()
         self.tool_mode: str = (
             raw_tool_mode if raw_tool_mode in ("compact", "full", "off") else "compact"
