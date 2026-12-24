@@ -552,7 +552,11 @@ class ClaudeRunner:
                 "answer the quick items inline and immediately start separate parallel Tasks via `create_task` "
                 "for the larger independent pieces so this main chat stays responsive. "
                 "Track tasks with `list_tasks` / `get_task_status`, send follow-ups with `message_task`, "
-                "and close completed ones with `close_task`."
+                "and close completed ones with `close_task`. "
+                "You may also receive internal `[TASK EVENT]` triggers when a background task finishes (`done`) "
+                "or gets blocked (`needs_input`). Read the event payload, reply to the user with a concise summary "
+                "and topic link (or clearly ask for their decision on `needs_input`), and close finished tasks "
+                "with `close_task` when appropriate."
             )
 
         return ClaudeAgentOptions(

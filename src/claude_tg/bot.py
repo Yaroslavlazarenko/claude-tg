@@ -210,6 +210,7 @@ _TASK_STATUS_ICONS = {
     "closed": "🗄",
 }
 _VALID_TASK_STATUSES = {"working", "needs_input", "done", "idle", "closed"}
+_TASK_EVENT_MAX_CHARS = 8000
 
 
 def _topic_link(chat_id: int, thread_id: int | None) -> str:
@@ -1266,7 +1267,8 @@ class ClaudeTelegramBot:
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-        self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
+        if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
+            self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
         try:
             await chat.runner.inject(prompt)
@@ -1436,7 +1438,8 @@ class ClaudeTelegramBot:
         chat.buffer.clear()
         chat.buffer_photos.clear()
         chat.buffer_docs.clear()
-        chat.turn_triggers.extend(chat.buffer_triggers)
+        triggers = list(chat.buffer_triggers)
+        chat.turn_triggers.extend(triggers)
         chat.buffer_triggers.clear()
 
         if not text and not photos and not docs:
@@ -1471,7 +1474,8 @@ class ClaudeTelegramBot:
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-        self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
+        if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
+            self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
         stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
         chat.stream = stream
@@ -1750,9 +1754,109 @@ class ClaudeTelegramBot:
         except Exception as e:
             logger.warning("Failed to notify main chat about task %s: %s", task.thread_id, e)
 
+    def _format_task_event_trigger(
+        self,
+        task: _ChatSession,
+        status: str,
+        summary: str = "",
+    ) -> str:
+        label = task.title or f"Task {task.thread_id}"
+        link = _topic_link(task.chat_id, task.thread_id)
+        link_part = f" ({link})" if link else ""
+        header = f'[TASK EVENT] Task #{task.thread_id} "{label}"{link_part} status={status}'
+
+        parts = [header]
+        note = (task.status_note or "").strip()
+        raw_summary = (summary or "").strip()
+        full_reply = (task.last_reply or "").strip()
+
+        if note and note != raw_summary and note != full_reply:
+            parts.append(f"Status note: {note}")
+
+        body = raw_summary or full_reply
+        if body:
+            if len(body) > _TASK_EVENT_MAX_CHARS:
+                total = len(body)
+                body = body[:_TASK_EVENT_MAX_CHARS].rstrip() + f"\n… [truncated, total {total} chars]"
+            label_body = "Question/note" if status == "needs_input" else "Result"
+            parts.append(f"{label_body}:\n{body}")
+
+        if full_reply and full_reply != raw_summary and raw_summary:
+            reply_body = full_reply
+            remaining = max(500, _TASK_EVENT_MAX_CHARS - len(raw_summary))
+            if len(reply_body) > remaining:
+                total = len(reply_body)
+                reply_body = reply_body[:remaining].rstrip() + f"\n… [truncated, total {total} chars]"
+            parts.append(f"Last reply:\n{reply_body}")
+
+        if status == "needs_input":
+            parts.append(
+                "Instruction: This background task is waiting for the user's decision or input. "
+                "Briefly summarize the context and clearly ask the user in this chat (include the topic link). "
+                "Once they respond, forward their answer with `message_task`."
+            )
+        else:
+            parts.append(
+                "Instruction: Read the task result above and send the user a concise summary "
+                "with the topic link. If the task is completely finished, optionally close it with "
+                "`close_task` or ask the user if anything else is needed."
+            )
+        return "\n\n".join(parts)
+
+    async def _wake_main_chat_for_task(
+        self,
+        task: _ChatSession,
+        status: str,
+        summary: str = "",
+        *,
+        bot=None,
+        silent: bool = False,
+    ) -> bool:
+        """Wake the main General session with full task context instead of sending raw text directly."""
+        if not task.is_task:
+            return False
+
+        main_chat = self._chats.get(task.chat_id)
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if main_chat is None or main_chat is task:
+            await self._notify_main_chat_task_status(
+                task, status, summary, bot=tg_bot, silent=silent
+            )
+            return False
+
+        if tg_bot is None:
+            logger.warning("Cannot wake main chat for task %s: no Telegram bot instance", task.thread_id)
+            return False
+
+        trigger_text = self._format_task_event_trigger(task, status, summary)
+        trigger_id = uuid.uuid4().hex[:12]
+        ctx = type("_Ctx", (), {"bot": tg_bot})()
+
+        try:
+            self.conversation_log.log_trigger(
+                trigger_text,
+                source="task_event",
+                trigger_id=trigger_id,
+                chat_id=task.chat_id,
+            )
+            main_chat.buffer.append(trigger_text)
+            main_chat.buffer_triggers.append(trigger_id)
+            await self._schedule_debounce(ctx, main_chat)
+            return True
+        except Exception as e:
+            logger.warning(
+                "Failed to wake main chat for task %s (%s); falling back to direct notification",
+                task.thread_id,
+                e,
+            )
+            await self._notify_main_chat_task_status(
+                task, status, summary, bot=tg_bot, silent=silent
+            )
+            return False
+
     async def _notify_main_chat_task_done(self, context, task: _ChatSession) -> None:
         bot = getattr(context, "bot", None) or (self._app.bot if self._app else None)
-        await self._notify_main_chat_task_status(
+        await self._wake_main_chat_for_task(
             task,
             "done",
             task.status_note or task.last_reply,
@@ -1779,10 +1883,11 @@ class ClaudeTelegramBot:
         self._save_tasks_state()
         await self._sync_topic_title(task, bot=bot)
         if notify_main and norm in ("needs_input", "done") and (norm != prev or (summary or "").strip()):
-            await self._notify_main_chat_task_status(
+            payload = (summary or "").strip() or task.status_note or (task.last_reply if norm == "done" else "")
+            await self._wake_main_chat_for_task(
                 task,
                 norm,
-                task.status_note or (task.last_reply if norm == "done" else ""),
+                payload,
                 bot=bot,
                 silent=(norm == "done"),
             )
