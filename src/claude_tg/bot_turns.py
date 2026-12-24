@@ -115,7 +115,8 @@ class TurnsMixin:
         try:
             if late_text:
                 await stream.push_text(late_text)
-            await stream.finalize(footer=_footer(result, turn.tool_count))
+            show_tools = self.get_tool_mode(chat.chat_id) != "off"
+            await stream.finalize(footer=_footer(result, turn.tool_count if show_tools else 0))
         except Exception:
             logger.exception("Failed to finish the message (chat=%s)", chat.chat_id)
         return True
@@ -149,6 +150,7 @@ class TurnsMixin:
             chat.record_event("SUBAGENT", desc)
             if turn.subagents is not None:
                 await turn.subagents.start(event.tool_id, desc, inp.get("subagent_type", ""))
+            await stream.push_tool_call(format_tool_call(event.tool_name, inp))
             return
         try:
             inp_short = json.dumps(event.tool_input, ensure_ascii=False)[:120] if event.tool_input else ""
@@ -185,8 +187,6 @@ class TurnsMixin:
                 )
             # User answered via inline button — start fresh message
             await stream.start_new_message()
-        elif tool_name in ("Agent", "Task"):
-            await stream.push_tool_call("✅ Subagent finished")
         elif self.config.verbose:
             await stream.push_tool_result(format_tool_result(event.text))
 
@@ -238,8 +238,7 @@ class TurnsMixin:
         text = f"❌ Error: {str(error)[:3000]}"
         if stream is not None:
             try:
-                await stream.new_text_block()
-                await stream.push_text(text)
+                await stream.push_notice(text)  # plain text, unlike the answer
                 await stream.finalize()
                 return
             except Exception as e:

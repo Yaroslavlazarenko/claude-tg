@@ -19,6 +19,7 @@ from claude_tg import runner as runner_module
 from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
 from claude_tg.header_proxy import HeaderCaptureProxy
+from claude_tg.message_chain import MessageChain
 from claude_tg.runner import ClaudeRunner, EventType, RunnerEvent
 
 CHAT = 123
@@ -378,6 +379,29 @@ async def test_error_is_a_paragraph_of_its_own(bot):
     assert chat.last_reply == "Partial\n\n❌ Error: killed"
 
 
+async def test_live_message_and_footer_count_the_same_tools(bot):
+    chat, stream, chain = bot._get_chat(CHAT), RecordingStream(), MessageChain()
+
+    async def push_tool_call(line):
+        chain.append_tool_call(line)
+
+    stream.push_tool_call = push_tool_call
+    turn = [
+        event("TOOL_USE", tool_name="Agent", tool_id="a1", tool_input={"description": "scan"}),
+        event("TOOL_USE", tool_name="Bash", tool_id="b1"),
+        event("TOOL_RESULT", tool_id="a1", text="Async agent launched"), event("TOOL_RESULT", tool_id="b1"),
+        event("RESULT"),
+    ]
+    with patch.object(bot_turns.SubagentStreamer, "start", AsyncMock()) as start:
+        await bot._stream_turn(play(*turn), stream, chat=chat)
+        start.assert_awaited_once()
+        assert chain.tool_count == 2
+        assert stream.args("finalize") == ["⏱ 0s · 2 tools"]
+        bot.set_tool_mode(CHAT, "off")
+        await bot._stream_turn(play(*turn), stream, chat=chat)
+    assert stream.args("finalize")[1] == "⏱ 0s"
+
+
 async def test_tool_done_only_when_no_parallel_call_is_open(bot):
     stream = RecordingStream()
     await bot._stream_turn(play(
@@ -489,7 +513,8 @@ async def test_failed_turn_is_reported_in_its_message(bot):
     chat.runner.run = run
     chat.buffer.append("hi")
     await bot._process_buffer(SimpleNamespace(bot=bot._app.bot), chat)
-    assert bot.streams[0].args("push_text") == ["Partial", "❌ Error: Process not alive"]
+    assert bot.streams[0].args("push_text") == ["Partial"]
+    assert bot.streams[0].args("push_notice") == ["❌ Error: Process not alive"]
     assert bot.streams[0].calls[-1][0] == "finalize"
 
 
