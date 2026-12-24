@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 
 from claude_tg.bg_status import (
     BgStatusIndicator,
@@ -90,6 +90,8 @@ def _make_fake_bot(next_msg_id: int = 101):
         edit_message_text=AsyncMock(),
         delete_message=AsyncMock(),
         send_chat_action=AsyncMock(),
+        pin_chat_message=AsyncMock(return_value=True),
+        unpin_chat_message=AsyncMock(return_value=True),
     )
 
 
@@ -224,7 +226,17 @@ class TestBgStatusIndicator:
         assert "Task A" in kwargs["text"]
         assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "stop_bg:900000001"
         assert indicator.message_id == 501
-        assert json.loads(state_path.read_text(encoding="utf-8")) == {"chat_id": 12345, "message_id": 501}
+        assert indicator.pinned is True
+        bot.pin_chat_message.assert_awaited_once_with(
+            chat_id=12345,
+            message_id=501,
+            disable_notification=True,
+        )
+        assert json.loads(state_path.read_text(encoding="utf-8")) == {
+            "chat_id": 12345,
+            "message_id": 501,
+            "pinned": True,
+        }
 
         # Immediate repeat tick -> no duplicate send, no edit
         await indicator.tick(bot)
@@ -252,12 +264,14 @@ class TestBgStatusIndicator:
         await indicator.tick(bot)
         bot.edit_message_text.assert_awaited_once()
 
-        # Task finishes -> auto-deleted immediately and state file removed
+        # Task finishes -> unpinned and auto-deleted immediately and state file removed
         t1.runner.is_processing = False
         t1.status = "done"
         await indicator.tick(bot)
+        bot.unpin_chat_message.assert_awaited_once_with(chat_id=12345, message_id=501)
         bot.delete_message.assert_awaited_once_with(chat_id=12345, message_id=501)
         assert indicator.message_id is None
+        assert indicator.pinned is False
         assert not state_path.exists()
 
     @pytest.mark.asyncio
@@ -331,6 +345,9 @@ class TestBgStatusIndicator:
         bot.send_message.return_value = SimpleNamespace(message_id=600)
         await indicator.tick(bot)
         assert indicator.message_id == 600
+        bot.pin_chat_message.assert_awaited_once_with(
+            chat_id=12345, message_id=600, disable_notification=True
+        )
 
         # Message is not modified -> treated cleanly, message_id preserved
         clock.advance(6.0)
@@ -351,16 +368,22 @@ class TestBgStatusIndicator:
         await indicator.tick(bot)
         assert bot.edit_message_text.await_count == calls_before_backoff
 
-        # Message to edit not found -> clears id, next tick recreates cleanly once
+        # Message to edit not found -> clears id, next tick recreates & pins cleanly once
         clock.advance(10.0)
         bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
         await indicator.tick(bot)
         assert indicator.message_id is None
+        assert indicator.pinned is False
 
         bot.send_message.return_value = SimpleNamespace(message_id=601)
         bot.send_chat_action.side_effect = NetworkError("blip")
         await indicator.tick(bot)
         assert indicator.message_id == 601
+        assert indicator.pinned is True
+        bot.pin_chat_message.assert_awaited_with(
+            chat_id=12345, message_id=601, disable_notification=True
+        )
+        assert bot.pin_chat_message.await_count == 2
 
     @pytest.mark.asyncio
     async def test_cleanup_stale_and_shutdown_message(self, tmp_path):
@@ -371,12 +394,233 @@ class TestBgStatusIndicator:
             get_tasks=lambda: [],
             state_path=state_path,
         )
+        order: list[str] = []
         bot = _make_fake_bot()
-        bot.delete_message.side_effect = BadRequest("Message to delete not found")
+
+        async def _unpin(**kwargs):
+            order.append(f"unpin:{kwargs['message_id']}")
+            return True
+
+        async def _delete(**kwargs):
+            order.append(f"delete:{kwargs['message_id']}")
+            raise BadRequest("Message to delete not found")
+
+        bot.unpin_chat_message.side_effect = _unpin
+        bot.delete_message.side_effect = _delete
+
         gone = await indicator.cleanup_stale(bot)
         assert gone is True
+        bot.unpin_chat_message.assert_awaited_once_with(chat_id=12345, message_id=777)
         bot.delete_message.assert_awaited_once_with(chat_id=12345, message_id=777)
+        assert order == ["unpin:777", "delete:777"]
         assert not state_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_unpin_before_delete_on_autodelete_and_cleanup_message(self, tmp_path):
+        clock = _Clock()
+        t1 = _make_fake_task(900_000_001, current_activity="step 1", turn_started=clock.wall)
+        tasks = [t1]
+        state_path = tmp_path / "bg_status.json"
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            state_path=state_path,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        events: list[str] = []
+        bot = _make_fake_bot(next_msg_id=700)
+
+        async def _unpin(**kwargs):
+            events.append(f"unpin:{kwargs['message_id']}")
+            return True
+
+        async def _delete(**kwargs):
+            events.append(f"delete:{kwargs['message_id']}")
+
+        bot.unpin_chat_message.side_effect = _unpin
+        bot.delete_message.side_effect = _delete
+
+        # Create -> auto-delete when idle
+        await indicator.tick(bot)
+        assert indicator.message_id == 700
+        tasks.clear()
+        await indicator.tick(bot)
+        assert events == ["unpin:700", "delete:700"]
+
+        # Create -> cleanup_message during stop/restart
+        events.clear()
+        tasks.append(_make_fake_task(900_000_002, current_activity="step 2", turn_started=clock.wall))
+        await indicator.tick(bot)
+        assert indicator.message_id == 701
+        gone = await indicator.cleanup_message(bot, timeout=2.0)
+        assert gone is True
+        assert events == ["unpin:701", "delete:701"]
+        assert indicator.message_id is None
+        assert indicator.pinned is False
+        assert not state_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda: Forbidden("Not enough rights to pin a message"),
+            lambda: BadRequest("Chat_not_modified or cannot pin"),
+            lambda: TimedOut("pin timeout"),
+            lambda: RetryAfter(datetime.timedelta(seconds=12)),
+        ],
+    )
+    async def test_pin_and_unpin_errors_are_graceful(self, tmp_path, exc_factory):
+        clock = _Clock()
+        t1 = _make_fake_task(900_000_001, current_activity="work", turn_started=clock.wall)
+        tasks = [t1]
+        state_path = tmp_path / "bg_status.json"
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            state_path=state_path,
+            edit_interval=5.0,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        bot = _make_fake_bot(next_msg_id=800)
+        bot.pin_chat_message.side_effect = exc_factory()
+
+        # Status creation still succeeds even if pin fails
+        await indicator.tick(bot)
+        assert indicator.message_id == 800
+        assert indicator.pinned is False
+        assert json.loads(state_path.read_text(encoding="utf-8")) == {
+            "chat_id": 12345,
+            "message_id": 800,
+            "pinned": False,
+        }
+
+        # Edits are NOT blocked even when pin raised RetryAfter
+        clock.advance(6.0)
+        t1.current_activity = "work 2"
+        await indicator.tick(bot)
+        bot.edit_message_text.assert_awaited_once()
+
+        # Now test unpin raising the same error on idle auto-delete: delete still proceeds
+        bot2 = _make_fake_bot(next_msg_id=810)
+        clock.advance(20.0)
+        ind2 = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            state_path=tmp_path / "bg_status_2.json",
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        await ind2.tick(bot2)
+        assert ind2.pinned is True
+        bot2.unpin_chat_message.side_effect = exc_factory()
+        tasks.clear()
+        await ind2.tick(bot2)
+        bot2.unpin_chat_message.assert_awaited_once_with(chat_id=12345, message_id=810)
+        bot2.delete_message.assert_awaited_once_with(chat_id=12345, message_id=810)
+        assert ind2.message_id is None
+        assert ind2.pinned is False
+
+        # And cleanup_stale still deletes even when unpin raises
+        stale_path = tmp_path / "stale.json"
+        stale_path.write_text(
+            json.dumps({"chat_id": 12345, "message_id": 820, "pinned": True}),
+            encoding="utf-8",
+        )
+        bot3 = _make_fake_bot()
+        bot3.unpin_chat_message.side_effect = exc_factory()
+        ind3 = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: [],
+            state_path=stale_path,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        assert await ind3.cleanup_stale(bot3) is True
+        bot3.unpin_chat_message.assert_awaited_once_with(chat_id=12345, message_id=820)
+        bot3.delete_message.assert_awaited_once_with(chat_id=12345, message_id=820)
+        assert not stale_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_pin_retryafter_respects_backoff_without_blocking_updates(self, tmp_path):
+        clock = _Clock()
+        t1 = _make_fake_task(900_000_001, current_activity="step 1", turn_started=clock.wall)
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: [t1],
+            state_path=tmp_path / "bg_status.json",
+            edit_interval=5.0,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        bot = _make_fake_bot(next_msg_id=900)
+        bot.pin_chat_message.side_effect = RetryAfter(datetime.timedelta(seconds=15))
+
+        await indicator.tick(bot)
+        assert indicator.message_id == 900
+        assert indicator.pinned is False
+        assert bot.pin_chat_message.await_count == 1
+
+        # Simulate manual deletion + recreate within the 15s pin backoff:
+        # message is recreated, pin_chat_message is NOT hammered during backoff
+        clock.advance(6.0)
+        t1.current_activity = "step 2"
+        bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        await indicator.tick(bot)
+        assert indicator.message_id is None
+
+        bot.edit_message_text.side_effect = None
+        bot.pin_chat_message.side_effect = None
+        await indicator.tick(bot)
+        assert indicator.message_id == 901
+        assert indicator.pinned is False
+        assert bot.pin_chat_message.await_count == 1
+
+        # After backoff expires, a newly recreated message pins normally
+        clock.advance(10.0)
+        t1.current_activity = "step 3"
+        bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        await indicator.tick(bot)
+        await indicator.tick(bot)
+        assert indicator.message_id == 902
+        assert indicator.pinned is True
+        assert bot.pin_chat_message.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_bot_without_pin_and_unpin_methods(self, tmp_path):
+        clock = _Clock()
+        t1 = _make_fake_task(900_000_001, current_activity="step 1", turn_started=clock.wall)
+        tasks = [t1]
+        state_path = tmp_path / "bg_status.json"
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            state_path=state_path,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        minimal_bot = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=950)),
+            edit_message_text=AsyncMock(),
+            delete_message=AsyncMock(),
+            send_chat_action=AsyncMock(),
+        )
+        await indicator.tick(minimal_bot)
+        assert indicator.message_id == 950
+        assert indicator.pinned is False
+
+        tasks.clear()
+        await indicator.tick(minimal_bot)
+        minimal_bot.delete_message.assert_awaited_once_with(chat_id=12345, message_id=950)
+        assert indicator.message_id is None
+
+        state_path.write_text(
+            json.dumps({"chat_id": 12345, "message_id": 951, "pinned": True}),
+            encoding="utf-8",
+        )
+        assert await indicator.cleanup_stale(minimal_bot) is True
+        minimal_bot.delete_message.assert_awaited_with(chat_id=12345, message_id=951)
 
     @pytest.mark.asyncio
     async def test_watcher_loop_runs_and_cancels_cleanly(self, tmp_path):

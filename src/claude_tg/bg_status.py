@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
 logger = logging.getLogger(__name__)
 
@@ -196,12 +196,14 @@ class BgStatusIndicator:
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._message_id: int | None = None
+        self._pinned: bool = False
         self._last_text: str = ""
         self._last_markup_sig: tuple[tuple[tuple[str, str], ...], ...] | None = None
         self._last_edit_at: float = 0.0
         self._last_typing_at: float = 0.0
         self._backoff_until: float = 0.0
         self._typing_backoff_until: float = 0.0
+        self._pin_backoff_until: float = 0.0
         self._started_fallback: dict[tuple[int, int], float] = {}
         self._stopped: bool = False
 
@@ -209,31 +211,48 @@ class BgStatusIndicator:
     def message_id(self) -> int | None:
         return self._message_id
 
+    @property
+    def pinned(self) -> bool:
+        return self._pinned
+
     def notify(self) -> None:
         """Wake the background watcher promptly after task lifecycle changes."""
         self._wake.set()
 
     def _load_persisted_message_id(self) -> tuple[int, int] | None:
+        state = self._load_persisted_state()
+        if state is None:
+            return None
+        return state[0], state[1]
+
+    def _load_persisted_state(self) -> tuple[int, int, bool] | None:
         if not self._state_path or not self._state_path.is_file():
             return None
         try:
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
             cid = int(data.get("chat_id") or 0)
             mid = int(data.get("message_id") or 0)
+            pinned = bool(data.get("pinned", False))
             if cid and mid:
-                return cid, mid
+                return cid, mid, pinned
         except Exception as e:
             logger.debug("Failed to read bg_status state from %s: %s", self._state_path, e)
         return None
 
-    def _save_persisted_message_id(self, message_id: int) -> None:
+    def _save_persisted_message_id(self, message_id: int, *, pinned: bool = False) -> None:
         if not self._state_path:
             return
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps({"chat_id": self.chat_id, "message_id": int(message_id)}),
+                json.dumps(
+                    {
+                        "chat_id": self.chat_id,
+                        "message_id": int(message_id),
+                        "pinned": bool(pinned),
+                    }
+                ),
                 encoding="utf-8",
             )
             tmp.replace(self._state_path)
@@ -250,6 +269,7 @@ class BgStatusIndicator:
 
     def _reset_local_message_state(self) -> None:
         self._message_id = None
+        self._pinned = False
         self._last_text = ""
         self._last_markup_sig = None
         self._last_edit_at = 0.0
@@ -273,6 +293,91 @@ class BgStatusIndicator:
             if stale not in live_keys:
                 self._started_fallback.pop(stale, None)
         return active
+
+    async def _pin_message(self, bot: Any, chat_id: int, message_id: int) -> bool:
+        """Silently pin a status message. Return True if pinned, False otherwise."""
+        if not bot or not hasattr(bot, "pin_chat_message"):
+            return False
+        now_mono = self._monotonic()
+        if now_mono < self._pin_backoff_until:
+            return False
+        try:
+            res = await bot.pin_chat_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                disable_notification=True,
+            )
+            return res is not False
+        except RetryAfter as e:
+            self._pin_backoff_until = self._monotonic() + _retry_after_seconds(e)
+            logger.debug("bg_status pin_chat_message RetryAfter: %s", e)
+            return False
+        except (Forbidden, BadRequest) as e:
+            logger.debug("bg_status pin_chat_message unavailable (%s): %s", message_id, e)
+            return False
+        except (TimedOut, NetworkError, asyncio.TimeoutError) as e:
+            logger.debug("bg_status pin_chat_message transient error (%s): %s", message_id, e)
+            return False
+        except TelegramError as e:
+            logger.debug("bg_status pin_chat_message failed (%s): %s", message_id, e)
+            return False
+        except Exception as e:
+            logger.debug("bg_status pin_chat_message unexpected error (%s): %s", message_id, e)
+            return False
+
+    async def _unpin_message(
+        self,
+        bot: Any,
+        chat_id: int,
+        message_id: int,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        """Best-effort unpin of a status message before deletion."""
+        if not bot or not hasattr(bot, "unpin_chat_message"):
+            return False
+        now_mono = self._monotonic()
+        if now_mono < self._pin_backoff_until:
+            return False
+        coro = bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                await coro
+            return True
+        except RetryAfter as e:
+            self._pin_backoff_until = self._monotonic() + _retry_after_seconds(e)
+            logger.debug("bg_status unpin_chat_message RetryAfter: %s", e)
+            return False
+        except (Forbidden, BadRequest) as e:
+            logger.debug("bg_status unpin_chat_message skipped (%s): %s", message_id, e)
+            return False
+        except (TimedOut, NetworkError, asyncio.TimeoutError) as e:
+            logger.debug("bg_status unpin_chat_message transient error (%s): %s", message_id, e)
+            return False
+        except TelegramError as e:
+            logger.debug("bg_status unpin_chat_message failed (%s): %s", message_id, e)
+            return False
+        except Exception as e:
+            logger.debug("bg_status unpin_chat_message unexpected error (%s): %s", message_id, e)
+            return False
+
+    async def _unpin_and_delete(
+        self,
+        bot: Any,
+        chat_id: int,
+        message_id: int,
+        *,
+        force_unpin: bool = False,
+        timeout: float | None = None,
+    ) -> bool:
+        """Unpin best-effort (if pinned or forced) and then delete a status message."""
+        if force_unpin or self._pinned:
+            unpinned = await self._unpin_message(bot, chat_id, message_id, timeout=timeout)
+            if unpinned and not force_unpin:
+                self._pinned = False
+        return await self._delete_message(bot, chat_id, message_id, timeout=timeout)
 
     async def _delete_message(self, bot: Any, chat_id: int, message_id: int, *, timeout: float | None = None) -> bool:
         """Delete a status message. Return True if gone (deleted or already missing)."""
@@ -307,27 +412,27 @@ class BgStatusIndicator:
             return False
 
     async def cleanup_stale(self, bot: Any) -> bool:
-        """Delete an orphaned status message persisted from a previous bot process."""
+        """Unpin best-effort and delete an orphaned status message persisted from a previous bot process."""
         async with self._lock:
-            persisted = self._load_persisted_message_id()
+            persisted = self._load_persisted_state()
             if not persisted:
                 return False
-            cid, mid = persisted
+            cid, mid, _pinned = persisted
             if self._message_id == mid:
                 return False
-            gone = await self._delete_message(bot, cid, mid, timeout=5.0)
+            gone = await self._unpin_and_delete(bot, cid, mid, force_unpin=True, timeout=5.0)
             if gone:
                 self._clear_persisted_message_id()
             return gone
 
     async def cleanup_message(self, bot: Any, *, timeout: float = 3.0) -> bool:
-        """Delete the currently live status message during stop/restart."""
+        """Unpin best-effort and delete the currently live status message during stop/restart."""
         async with self._lock:
             mid = self._message_id
             cid = self.chat_id
             if mid is None:
                 return False
-            gone = await self._delete_message(bot, cid, mid, timeout=timeout)
+            gone = await self._unpin_and_delete(bot, cid, mid, timeout=timeout)
             if gone:
                 self._reset_local_message_state()
                 self._clear_persisted_message_id()
@@ -365,7 +470,7 @@ class BgStatusIndicator:
             if not active:
                 self._last_typing_at = 0.0
                 if self._message_id is not None and now_mono >= self._backoff_until:
-                    gone = await self._delete_message(bot, self.chat_id, self._message_id)
+                    gone = await self._unpin_and_delete(bot, self.chat_id, self._message_id)
                     if gone:
                         self._reset_local_message_state()
                         self._clear_persisted_message_id()
@@ -397,7 +502,8 @@ class BgStatusIndicator:
                         self._last_text = text
                         self._last_markup_sig = sig
                         self._last_edit_at = now_mono
-                        self._save_persisted_message_id(self._message_id)
+                        self._pinned = await self._pin_message(bot, self.chat_id, self._message_id)
+                        self._save_persisted_message_id(self._message_id, pinned=self._pinned)
                 except RetryAfter as e:
                     self._backoff_until = now_mono + _retry_after_seconds(e)
                     logger.debug("bg_status send_message RetryAfter: %s", e)
