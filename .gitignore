@@ -21,6 +21,7 @@ venv/
 
 # Environment
 .env
+data/api_token
 
 # Claude Code local settings
 .claude/settings.local.json

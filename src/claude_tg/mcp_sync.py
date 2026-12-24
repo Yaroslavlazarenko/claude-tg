@@ -10,7 +10,7 @@ from typing import Any, Callable, Sequence
 logger = logging.getLogger(__name__)
 
 DEFAULT_MCP_BINARY = "claude-tg-mcp"
-_TRACKED_PACKAGE_MODULES = ("mcp_server.py", "conversation_log.py")
+_TRACKED_PACKAGE_MODULES = ("mcp_server.py", "conversation_log.py", "api_token.py")
 
 
 @dataclass(frozen=True)

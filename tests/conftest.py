@@ -11,6 +11,8 @@ def _isolate_live_env(monkeypatch, tmp_path):
         "TELEGRAM_ALLOWED_CHAT_IDS",
         "TELEGRAM_THREAD_ID",
         "CLAUDE_TG_TOOL_MODE",
+        "CLAUDE_TG_API_TOKEN",
+        "CLAUDE_TG_TRIGGER_PORT",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CLAUDE_WORK_DIR", str(tmp_path))
