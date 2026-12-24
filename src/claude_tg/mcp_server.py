@@ -281,16 +281,13 @@ async def redownload_telegram_file(file_id: str, filename: str | None = None) ->
     from telegram import Bot
     from .media import MediaHandler
 
-    media = MediaHandler()
+    # The bot's own folder: it deletes old files there
+    media = MediaHandler(os.path.join(os.environ.get("CLAUDE_WORK_DIR", os.getcwd()), "claude-tg-uploads"))
     bot = Bot(token=token)
     try:
         async with bot:
             tg_file = await bot.get_file(file_id)
-            # Only the base name: the caller must not pick a place outside the uploads dir.
-            target_name = Path(filename or tg_file.file_path or "").name
-            if target_name in ("", ".."):
-                target_name = f"file_{file_id[:12]}"
-            local_path = os.path.join(media.upload_dir, target_name)
+            local_path = media.new_path(filename or tg_file.file_path, f"file_{file_id[:12]}")
             await tg_file.download_to_drive(local_path)
         return f"Downloaded to {local_path}"
     except Exception as e:

@@ -65,11 +65,8 @@ class CallbacksMixin:
                     # Pressed twice, deleted or too old; PTB raises TypeError without a message to edit
                     logger.debug("Pressed message not updated: %s", e)
                 return
-            await chat.runner.cancel()
-            chat.reset_deferred_done()
-            if chat.stream:
-                await chat.stream.finalize(cancelled=True)
-                chat.stream = None
+            if stream := await self._interrupt_turn(chat):
+                await stream.finalize(cancelled=True)
 
     async def handle_stop_bg_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline stop buttons on the headless background-task status message."""
@@ -175,10 +172,8 @@ class CallbacksMixin:
             logger.info("Stop for a stale draft %s — ignored", data.get("draft_id"))
             return
         logger.info("Stop pressed on draft %s — cancelling turn", data.get("draft_id"))
-        await chat.runner.cancel()
-        if chat.stream:
-            await chat.stream.finalize(cancelled=True)
-            chat.stream = None
+        if stream := await self._interrupt_turn(chat):
+            await stream.finalize(cancelled=True)
 
     # --- Ask with buttons callback ---
 

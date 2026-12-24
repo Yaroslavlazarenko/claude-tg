@@ -1,9 +1,12 @@
 """Handle incoming photos and files from Telegram."""
-import os
-import time
 import asyncio
+import contextlib
 import logging
+import os
+import shutil
 import tempfile
+import time
+from collections.abc import Hashable
 from pathlib import Path
 
 from telegram import PhotoSize, Document, Voice
@@ -11,6 +14,24 @@ from telegram import PhotoSize, Document, Voice
 logger = logging.getLogger(__name__)
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+_FOLDER_PREFIX = "upload-"  # every upload gets a folder of its own, see new_path()
+_MAX_NAME_BYTES = 200  # file systems allow 255
+_TRANSCRIBE_TIMEOUT = 60.0
+
+
+def _safe_name(name: str | None, fallback: str) -> str:
+    """Turn a file name sent by Telegram into one that is safe to write and easy to read."""
+    base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = "".join(c if c.isprintable() else " " if c.isspace() else "_" for c in base).strip()
+    if not base.strip(". "):  # "", ".", ".."
+        base = fallback
+    if len(base.encode()) > _MAX_NAME_BYTES:
+        stem, ext = os.path.splitext(base)
+        if len(ext.encode()) > 20:  # a dot somewhere in a long name, not an extension
+            stem, ext = base, ""
+        room = _MAX_NAME_BYTES - len(ext.encode())
+        base = stem.encode()[:room].decode(errors="ignore").rstrip() + ext
+    return base
 
 
 class MediaHandler:
@@ -23,6 +44,7 @@ class MediaHandler:
         os.makedirs(self.upload_dir, exist_ok=True)
         self._files: list[str] = []
         self._meta: dict[str, dict] = {}  # local_path → {file_id, filename, kind}
+        self._owners: dict[str, Hashable] = {}  # local_path → session that received the file
 
     def get_meta(self, local_path: str) -> dict | None:
         return self._meta.get(local_path)
@@ -40,100 +62,101 @@ class MediaHandler:
                 else:
                     raise
 
-    async def save_photo(self, photo: PhotoSize, bot) -> str:
+    def new_path(self, filename: str | None, fallback: str = "file") -> str:
+        """Path for a new upload, in a folder of its own.
+
+        The name stays readable for Claude, and files with the same name do not
+        overwrite each other.
+        """
+        os.makedirs(self.upload_dir, exist_ok=True)
+        folder = tempfile.mkdtemp(prefix=_FOLDER_PREFIX, dir=self.upload_dir)
+        return os.path.join(folder, _safe_name(filename, fallback))
+
+    async def _save(self, file, filename: str | None, *, file_id: str, kind: str, owner: Hashable, fallback: str = "file") -> str:
+        """Download to a new path and remember the file. Returns the path."""
+        local_path = self.new_path(filename, fallback)
+        try:
+            await file.download_to_drive(local_path)
+        except BaseException:
+            self._remove(local_path)
+            raise
+        self._files.append(local_path)
+        self._meta[local_path] = {
+            "file_id": file_id,
+            "filename": os.path.basename(local_path),
+            "kind": kind,
+        }
+        self._owners[local_path] = owner
+        logger.info(f"Saved {kind}: {local_path}")
+        return local_path
+
+    async def save_photo(self, photo: PhotoSize, bot, owner: Hashable = None) -> str:
         """Download a photo and return local path."""
         file = await self._get_file(photo.file_id, bot)
         ext = Path(file.file_path).suffix if file.file_path else ".jpg"
-        local_path = os.path.join(self.upload_dir, f"photo_{photo.file_unique_id}{ext}")
-        await file.download_to_drive(local_path)
-        self._files.append(local_path)
-        self._meta[local_path] = {
-            "file_id": photo.file_id,
-            "filename": os.path.basename(local_path),
-            "kind": "photo",
-        }
-        logger.info(f"Saved photo: {local_path}")
-        return local_path
+        name = f"photo_{photo.file_unique_id}{ext}"
+        return await self._save(file, name, file_id=photo.file_id, kind="photo", owner=owner)
 
-    async def save_document(self, doc: Document, bot) -> str:
+    async def save_document(self, doc: Document, bot, owner: Hashable = None) -> str:
         """Download a document and return local path."""
         file = await self._get_file(doc.file_id, bot)
-        filename = doc.file_name or f"file_{doc.file_unique_id}"
-        local_path = os.path.join(self.upload_dir, filename)
-        await file.download_to_drive(local_path)
-        self._files.append(local_path)
-        self._meta[local_path] = {
-            "file_id": doc.file_id,
-            "filename": filename,
-            "kind": "document",
-        }
-        logger.info(f"Saved document: {local_path}")
-        return local_path
+        return await self._save(
+            file, doc.file_name, file_id=doc.file_id, kind="document", owner=owner,
+            fallback=f"file_{doc.file_unique_id}",
+        )
 
-    async def save_audio(self, audio, bot) -> str:
+    async def save_audio(self, audio, bot, owner: Hashable = None) -> str:
         """Download an audio file (music track) and return local path.
 
         Telegram `Audio` carries file_name/performer/title; we preserve the
         original filename when present so downstream tools (music-library skill)
         get a sane name and extension."""
         file = await self._get_file(audio.file_id, bot)
-        ext = Path(file.file_path).suffix if file.file_path else ""
-        if audio.file_name:
-            filename = audio.file_name
-        else:
-            stem_parts = [p for p in (audio.performer, audio.title) if p]
-            stem = " - ".join(stem_parts) if stem_parts else f"audio_{audio.file_unique_id}"
-            filename = f"{stem}{ext or '.mp3'}"
-        local_path = os.path.join(self.upload_dir, filename)
-        await file.download_to_drive(local_path)
-        self._files.append(local_path)
-        self._meta[local_path] = {
-            "file_id": audio.file_id,
-            "filename": filename,
-            "kind": "audio",
-        }
-        logger.info(f"Saved audio: {local_path}")
-        return local_path
+        ext = (Path(file.file_path).suffix if file.file_path else "") or ".mp3"
+        title = " - ".join(p for p in (audio.performer, audio.title) if p)
+        name = audio.file_name or (f"{title}{ext}".replace("/", "_") if title else None)  # AC/DC
+        return await self._save(
+            file, name, file_id=audio.file_id, kind="audio", owner=owner,
+            fallback=f"audio_{audio.file_unique_id}{ext}",
+        )
 
-    async def save_voice(self, voice: Voice, bot) -> str:
+    async def save_voice(self, voice: Voice, bot, owner: Hashable = None) -> str:
         """Download a voice message and return local path."""
         file = await self._get_file(voice.file_id, bot)
-        local_path = os.path.join(self.upload_dir, f"voice_{voice.file_unique_id}.ogg")
-        await file.download_to_drive(local_path)
-        self._files.append(local_path)
-        self._meta[local_path] = {
-            "file_id": voice.file_id,
-            "filename": os.path.basename(local_path),
-            "kind": "voice",
-        }
-        logger.info(f"Saved voice: {local_path}")
-        return local_path
+        name = f"voice_{voice.file_unique_id}.ogg"
+        return await self._save(file, name, file_id=voice.file_id, kind="voice", owner=owner)
 
-    async def redownload(self, file_id: str, filename: str, bot) -> str:
+    async def redownload(self, file_id: str, filename: str, bot, owner: Hashable = None) -> str:
         """Re-download a file by its Telegram file_id (for recovering wiped uploads)."""
         file = await self._get_file(file_id, bot)
-        local_path = os.path.join(self.upload_dir, filename)
-        await file.download_to_drive(local_path)
-        self._files.append(local_path)
-        self._meta[local_path] = {
-            "file_id": file_id,
-            "filename": filename,
-            "kind": "redownload",
-        }
-        logger.info(f"Redownloaded: {local_path}")
-        return local_path
+        return await self._save(file, filename, file_id=file_id, kind="redownload", owner=owner)
 
     async def transcribe_voice(self, ogg_path: str, api_key: str) -> str:
         """Transcribe voice message using Groq Whisper API."""
+        try:
+            # In a thread: the client is synchronous and would stop the whole bot meanwhile.
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._transcribe, ogg_path, api_key), _TRANSCRIBE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"no answer from Groq within {_TRANSCRIBE_TIMEOUT:.0f} s") from None
+
+    @staticmethod
+    def _transcribe(ogg_path: str, api_key: str) -> str:
         from groq import Groq
 
-        client = Groq(api_key=api_key)
-        with open(ogg_path, "rb") as f:
-            transcription = client.audio.transcriptions.create(
-                file=(os.path.basename(ogg_path), f),
-                model="whisper-large-v3",
-            )
-        return transcription.text
+        # A thread cannot be cancelled: both attempts together must end within the limit.
+        client = Groq(api_key=api_key, timeout=_TRANSCRIBE_TIMEOUT / 2, max_retries=1)
+        try:
+            with open(ogg_path, "rb") as f:
+                transcription = client.audio.transcriptions.create(
+                    file=(os.path.basename(ogg_path), f),
+                    model="whisper-large-v3",
+                )
+            return transcription.text
+        finally:
+            with contextlib.suppress(Exception):
+                client.close()
 
     def build_prompt(self, text: str, photo_paths: list[str], doc_paths: list[str]) -> str:
         """Build a prompt that includes references to uploaded files."""
@@ -146,8 +169,17 @@ class MediaHandler:
             parts.append(text)
         return "\n".join(parts) if parts else text
 
-    def cleanup(self, keep: list[str] | None = None):
-        """Remove tracked files except those in `keep`.
+    def _remove(self, path: str) -> None:
+        """Delete a file and the folder that was made for it."""
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        folder = os.path.dirname(path)
+        if os.path.basename(folder).startswith(_FOLDER_PREFIX):
+            with contextlib.suppress(OSError):  # not empty: Claude has put something of its own there
+                os.rmdir(folder)
+
+    def cleanup(self, keep: list[str] | None = None, owner: Hashable = None):
+        """Remove tracked files except those in `keep`; with `owner`, only that session's files.
 
         Files in `keep` (e.g. current buffer) survive cleanup — protects against
         wiping a file that was just downloaded for a turn that's about to start.
@@ -155,15 +187,22 @@ class MediaHandler:
         keep_set = set(keep or [])
         survivors: list[str] = []
         for path in self._files:
-            if path in keep_set:
+            if path in keep_set or (owner is not None and self._owners.get(path) != owner):
                 survivors.append(path)
                 continue
-            try:
-                os.remove(path)
-                logger.debug(f"Cleaned up: {path}")
-            except OSError:
-                pass
+            self._remove(path)
+            self._meta.pop(path, None)
+            self._owners.pop(path, None)
+            logger.debug(f"Cleaned up: {path}")
         self._files = survivors
+
+    @staticmethod
+    def _last_change(path: str) -> float:
+        """Newest modification time of a file, or of a folder and everything in it."""
+        paths = [path]
+        for root, dirs, files in os.walk(path):
+            paths += [os.path.join(root, name) for name in dirs + files]
+        return max(os.lstat(p).st_mtime for p in paths)
 
     def cleanup_all(self, max_age_seconds: int = 86400):
         """Remove tracked files and stale files in upload dir.
@@ -184,15 +223,19 @@ class MediaHandler:
                 pass
         self.cleanup(keep=keep_recent)
 
-        # Also wipe stray files in upload dir (not tracked by this instance),
-        # but only if older than cutoff.
+        # Also wipe strays in upload dir (not tracked by this instance): files, and
+        # the folders of uploads. Only if nothing in them is newer than the cutoff.
         try:
             for f in os.listdir(self.upload_dir):
                 fp = os.path.join(self.upload_dir, f)
                 try:
-                    if os.path.getmtime(fp) <= cutoff:
+                    if self._last_change(fp) > cutoff:
+                        continue
+                    if f.startswith(_FOLDER_PREFIX) and os.path.isdir(fp) and not os.path.islink(fp):
+                        shutil.rmtree(fp)
+                    else:
                         os.remove(fp)
-                        logger.debug(f"Cleaned up stale: {fp}")
+                    logger.debug(f"Cleaned up stale: {fp}")
                 except OSError:
                     pass
         except OSError:

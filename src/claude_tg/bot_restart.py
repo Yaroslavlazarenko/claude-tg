@@ -1,12 +1,14 @@
-"""Continue interrupted turns after a bot restart."""
+"""Stop the bot in good order and continue interrupted turns after the restart."""
 import asyncio
 import json
 import logging
 import time
 import uuid
+from collections.abc import Iterable
 
 from telegram.ext import Application
 
+from .formatter import strip_markup
 from .message_context import normalize_thread_id
 from .session import (
     _RESTART_RESUME_DELAY_SECONDS,
@@ -17,9 +19,30 @@ from .session import (
 
 logger = logging.getLogger(__name__)
 
+_RESTART_NOTE = "♻️ Bot is restarting, I will continue after startup..."
+_STOP_SECONDS = 5.0  # for all sessions together; systemd kills the service after 30
+_CANCEL_SECONDS = 1.0
+
+
+async def _end_tasks(tasks: Iterable[asyncio.Task], grace: float = 0.0) -> None:
+    """Give tasks `grace` seconds to end by themselves, then cancel them. Never waits much longer."""
+    pending = {t for t in tasks if t is not asyncio.current_task()}
+    for seconds in (grace, _CANCEL_SECONDS, _CANCEL_SECONDS):
+        if not pending:
+            return
+        done, pending = await asyncio.wait(pending, timeout=seconds)
+        for task in done:
+            if not task.cancelled() and task.exception():
+                logger.debug("Task %s failed: %r", task.get_name(), task.exception())
+        # Again in the next round: after the first cancel the SDK still lets Claude exit by itself
+        for task in pending:
+            task.cancel()
+    if pending:
+        logger.warning("Tasks still running: %s", ", ".join(t.get_name() for t in pending))
+
 
 class RestartResumeMixin:
-    """Continue interrupted turns after a bot restart."""
+    """Stop the bot in good order and continue interrupted turns after the restart."""
 
     @staticmethod
     def _extract_stream_message_info(stream) -> tuple[int | None, str]:
@@ -37,7 +60,8 @@ class RestartResumeMixin:
         chain = getattr(real, "chain", None)
         if chain is not None and hasattr(chain, "render"):
             try:
-                preview = str(chain.render() or "").strip()
+                # The restart note is sent as plain text, where markup would be shown as it is
+                preview = strip_markup(str(chain.render() or "")).strip()
             except Exception:
                 preview = ""
         if not preview and msg is not None:
@@ -77,7 +101,9 @@ class RestartResumeMixin:
         existing: dict | None = None,
     ) -> dict:
         msg_id, msg_text = self._extract_stream_message_info(chat.stream)
-        if msg_id is None and existing:
+        if msg_id is None and existing and chat.stream is None:
+            # Not while there is a stream: between two parts of an answer it has no live message,
+            # and the known one is a finished part, which the restart note must not replace
             msg_id = existing.get("stream_message_id")
         if not msg_text and existing:
             msg_text = str(existing.get("msg_text") or "")
@@ -202,26 +228,71 @@ class RestartResumeMixin:
         """Persist all active processing sessions and strip their Cancel buttons."""
         self._shutting_down = True
         active = [c for c in self._all_sessions() if c.runner.is_processing]
-        if not active:
-            return []
+        saved = [self._upsert_restart_resume_entry(c) for c in active]
+        if edit_messages:
+            saved = await asyncio.gather(*(self._mark_restarting(c, e, bot) for c, e in zip(active, saved)))
+        return list(saved)
+
+    async def _mark_restarting(self, chat: _ChatSession, entry: dict, bot=None) -> dict:
+        """Put the restart note into the message of a running turn, in place of its Cancel button."""
         tg_bot = bot or (self._app.bot if self._app else None)
-        note = "♻️ Bot is restarting, I will continue after startup..."
-        saved: list[dict] = []
-        for chat in active:
-            entry = self._upsert_restart_resume_entry(chat)
-            if edit_messages and tg_bot and entry.get("stream_message_id") and not entry.get("msg_cleaned"):
-                cleaned = await self._clear_cancel_and_mark_message(
-                    tg_bot,
-                    chat.chat_id,
-                    int(entry["stream_message_id"]),
-                    note,
-                    base_text=str(entry.get("msg_text") or ""),
-                    timeout=3.0,
-                )
-                if cleaned:
-                    entry = self._upsert_restart_resume_entry(chat, msg_cleaned=True)
-            saved.append(entry)
-        return saved
+        if tg_bot and entry.get("stream_message_id") and not entry.get("msg_cleaned"):
+            cleaned = await self._clear_cancel_and_mark_message(
+                tg_bot,
+                chat.chat_id,
+                int(entry["stream_message_id"]),
+                _RESTART_NOTE,
+                base_text=str(entry.get("msg_text") or ""),
+                timeout=3.0,
+            )
+            if cleaned:
+                entry = self._upsert_restart_resume_entry(chat, msg_cleaned=True)
+        return entry
+
+    async def _end_sessions(self, *, bot=None) -> None:
+        """Save the running turns for the next start and stop Claude everywhere, in bounded time.
+
+        A Claude process that still runs would keep the bot process from exiting.
+        """
+        self._stop_trigger_server()  # it would accept prompts that nobody runs any more
+        sessions = self._all_sessions()
+        active = [c for c in sessions if c.runner.is_processing]
+        alive = [c for c in sessions if c.runner.process_alive]
+        streaming = [c for c in active if c in alive and c.stream is not None]
+        entries = await self._save_and_mark_restarting_sessions(edit_messages=False)
+        await self._stop_claude(sessions)
+        unmarked = []
+        for chat, entry in zip(active, entries):
+            if chat in streaming and (chat.stream is None or getattr(chat.stream, "_closed", False)):
+                # The turn itself has sent the note, or left it to the outbox if Telegram is down
+                self._upsert_restart_resume_entry(chat, msg_cleaned=True)
+            else:
+                unmarked.append(self._mark_restarting(chat, entry, bot))
+        await asyncio.gather(*unmarked)
+        # What is left are turns that wait for something else, e.g. for Claude to start
+        await _end_tasks([t for c in sessions for t in (c.debounce_task, c.inject_task) if t], grace=_CANCEL_SECONDS)
+        await self._stop_claude([c for c in sessions if c.runner.process_alive and c not in alive])
+
+    async def _stop_claude(self, chats: list[_ChatSession]) -> None:
+        """Stop the Claude processes of these sessions, all at once."""
+        await _end_tasks([asyncio.create_task(self._stop_one_claude(c)) for c in chats], grace=_STOP_SECONDS)
+
+    @staticmethod
+    async def _stop_one_claude(chat: _ChatSession) -> None:
+        runner, stream = chat.runner, chat.stream
+        alive = runner.process_alive
+        note = None
+        if alive and stream is not None:
+            # A turn whose Claude is gone sends the text it has: let the note be the end of it
+            note = asyncio.create_task(stream.push_notice(_RESTART_NOTE))
+        if runner.is_processing or runner.has_active_background_tasks():
+            await runner.cancel()  # stop() would give the unfinished work another 5 seconds
+        elif alive:
+            await runner.stop()
+        if note is not None:
+            await asyncio.gather(note, return_exceptions=True)
+            while chat.stream is not None:
+                await asyncio.sleep(0.05)
 
     def _format_restart_resume_trigger(self, entry: dict) -> str:
         activity = str(entry.get("last_tool_summary") or entry.get("current_activity") or "").strip()
@@ -321,5 +392,5 @@ class RestartResumeMixin:
                 chat.buffer_triggers.append(trigger_id)
                 await self._schedule_debounce(ctx, chat)
 
-        self._restart_resume_task = asyncio.create_task(_wake_all())
+        self._restart_resume_task = self._start_background(_wake_all(), "restart-resume")
         return {(c.chat_id, c.thread_id) for c, _ in to_resume}
