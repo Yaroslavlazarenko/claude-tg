@@ -74,7 +74,7 @@ class StateMixin:
     def _tools_selector_text(mode: str) -> str:
         norm = normalize_tool_mode(mode)
         desc = TOOL_MODE_DESCRIPTIONS[norm]
-        return f"🛠 Режим вывода тулов: {norm} — {desc}\n\nВыбери режим или используй /tools [compact|full|off]"
+        return f"🛠 Tool output: {norm} — {desc}\n\nPick a mode or use /tools [compact|full|off]"
 
     @staticmethod
     def _tools_selector_keyboard(current_mode: str) -> InlineKeyboardMarkup:

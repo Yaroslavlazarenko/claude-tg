@@ -1,6 +1,6 @@
 ---
 name: chat-history
-description: Search or recall past Telegram chat messages, earlier decisions, file uploads, or old topics when the user asks what was discussed before ("вспомни", "о чем говорили", "раньше обсуждали", "мы уже это делали", "search chat history").
+description: Search or recall past Telegram chat messages, earlier decisions, file uploads, or old topics when the user asks what was discussed before ("remember", "what did we talk about", "we discussed this earlier", "we already did this", "search chat history"), in any language.
 ---
 
 # Telegram Chat History Search
@@ -17,7 +17,7 @@ Every Telegram message (user, assistant, triggers, direct alerts, uploaded file 
 
 1. **Keyword / topic search (preferred):**
    Use **`Grep`** on `__WORK_DIR__/data/chat_history.md` with case-insensitive matching (`-i: true`) and context lines (`-C: 8` or `-A: 12` / `-B: 4`) to get the surrounding question and answer.
-   - Example regexes: `кот[её]л|Airfel`, `G5|диплом`, `\.docx|Забарн`.
+   - Example regexes: `boiler|Airfel`, `G5|diploma`, `\.docx|invoice`.
 
 2. **Read a section or the end of the chat:**
    Use **`Read`** with `offset` and `limit` on `__WORK_DIR__/data/chat_history.md` around the line number returned by `Grep`.

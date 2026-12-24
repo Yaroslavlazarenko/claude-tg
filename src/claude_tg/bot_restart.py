@@ -205,7 +205,7 @@ class RestartResumeMixin:
         if not active:
             return []
         tg_bot = bot or (self._app.bot if self._app else None)
-        note = "♻️ Бот перезапускается — продолжу после старта..."
+        note = "♻️ Bot is restarting, I will continue after startup..."
         saved: list[dict] = []
         for chat in active:
             entry = self._upsert_restart_resume_entry(chat)
@@ -227,16 +227,16 @@ class RestartResumeMixin:
         activity = str(entry.get("last_tool_summary") or entry.get("current_activity") or "").strip()
         last_prompt = str(entry.get("last_prompt") or "").strip()
         parts = [
-            "[RESTART RESUME] Бот был перезапущен во время выполнения твоего предыдущего хода."
+            "[RESTART RESUME] The bot was restarted while your previous turn was running."
         ]
         if activity:
-            parts.append(f"Последнее действие до рестарта: {activity}")
+            parts.append(f"Last action before the restart: {activity}")
         if last_prompt:
-            parts.append(f"Предыдущий запрос (начало): {last_prompt[:300]}")
+            parts.append(f"Previous request (beginning): {last_prompt[:300]}")
         parts.append(
-            "Инструкция: Проверь результат последнего действия (например, что сервис поднялся, "
-            "команды/тесты завершились) и коротко отчитайся пользователю или продолжи прерванную задачу. "
-            "НЕ вызывай `systemctl restart` / перезапуск бота повторно!"
+            "Instructions: check the result of the last action (for example, that the service came up or that "
+            "commands/tests finished), then briefly report to the user or continue the interrupted task. "
+            "Reply in the language of the conversation. Do NOT run `systemctl restart` or restart the bot again!"
         )
         return "\n\n".join(parts)
 
@@ -287,7 +287,7 @@ class RestartResumeMixin:
                     app.bot,
                     cid,
                     msg_id,
-                    "♻️ Прервано перезапуском",
+                    "♻️ Interrupted by a restart",
                     base_text=base_text,
                     timeout=3.0,
                 )

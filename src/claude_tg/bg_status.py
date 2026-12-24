@@ -99,16 +99,16 @@ def _task_activity_text(task: Any) -> str:
     if is_processing:
         base = current or status_note
         if bg_count > 0:
-            suffix = f"ждёт субагентов: {bg_count}"
+            suffix = f"waiting for subagents: {bg_count}"
             return f"{base} ({suffix})" if base else suffix
         return base
 
     # Not currently streaming a turn, but waiting on deferred/background subagents
     if bg_count > 0:
-        return f"ждёт субагентов ({bg_count})"
+        return f"waiting for subagents ({bg_count})"
     if status_note:
-        return _compact_text(f"ждёт завершения — {status_note}", _MAX_ACTIVITY_LEN)
-    return "ждёт субагентов"
+        return _compact_text(f"waiting to finish — {status_note}", _MAX_ACTIVITY_LEN)
+    return "waiting for subagents"
 
 
 def build_status_message(
@@ -119,7 +119,7 @@ def build_status_message(
 ) -> tuple[str, InlineKeyboardMarkup, tuple[tuple[tuple[str, str], ...], ...]]:
     """Render compact status text, inline stop keyboard, and a comparable markup signature."""
     now_ts = time.time() if now is None else now
-    header = f"⚙️ В фоне: {len(tasks)}"
+    header = f"⚙️ Background: {len(tasks)}"
     lines: list[str] = [header]
 
     for idx, task in enumerate(tasks):
@@ -139,7 +139,7 @@ def build_status_message(
         projected = "\n".join(lines + [line])
         if len(projected) > _MAX_MESSAGE_LEN - 40:
             remaining = len(tasks) - idx
-            lines.append(f"… и ещё {remaining}")
+            lines.append(f"… and {remaining} more")
             break
         lines.append(line)
 
@@ -150,7 +150,7 @@ def build_status_message(
     rows: list[list[InlineKeyboardButton]] = []
     if len(tasks) == 1:
         tid = int(tasks[0].thread_id)
-        rows.append([InlineKeyboardButton("⏹ Стоп", callback_data=f"stop_bg:{tid}")])
+        rows.append([InlineKeyboardButton("⏹ Stop", callback_data=f"stop_bg:{tid}")])
     elif len(tasks) > 1:
         btn_items: list[InlineKeyboardButton] = []
         for task in tasks[:_MAX_STOP_BUTTONS]:

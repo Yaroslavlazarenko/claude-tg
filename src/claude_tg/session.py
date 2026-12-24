@@ -123,7 +123,7 @@ class _ChatSession:
         self.inject_task: asyncio.Task | None = None
         self.pending_injections: int = 0
 
-        # Состояние хода для внешних вотчдогов (см. _write_turn_state)
+        # Turn state for external watchdogs (see _write_turn_state)
         self.turn_started: float = 0.0
         self.turn_last_event: float = 0.0
         self.turn_state_written: float = 0.0

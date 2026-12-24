@@ -91,7 +91,7 @@ def test_stream_keyboard_has_cancel_and_toggle(tmp_path):
     assert len(row) == 2
     assert row[0].text == "🛑 Cancel"
     assert row[0].callback_data == "claude_cancel"
-    assert row[1].text == "🔽 Тулы: компакт"
+    assert row[1].text == "🔽 Tools: compact"
     assert row[1].callback_data == "tools:toggle:-100123456"
 
 
@@ -130,13 +130,13 @@ def test_live_toggle_callback_rerenders_active_stream(tmp_path, monkeypatch):
         assert bot.get_tool_mode(-100555) == "full"
         assert "📂 Read: a.py" in msg.text
         assert "✏️ Edit: b.py" in msg.text
-        assert msg.edits[-1][1].inline_keyboard[0][1].text == "🔼 Тулы: все"
+        assert msg.edits[-1][1].inline_keyboard[0][1].text == "🔼 Tools: full"
 
         # Toggle full -> off (no text yet -> ⏳ Thinking...)
         await bot.handle_tools_callback(update, SimpleNamespace())
         assert bot.get_tool_mode(-100555) == "off"
         assert msg.text == "⏳ Thinking..."
-        assert msg.edits[-1][1].inline_keyboard[0][1].text == "🙈 Тулы: скрыть"
+        assert msg.edits[-1][1].inline_keyboard[0][1].text == "🙈 Tools: off"
 
         # Toggle off -> compact
         await bot.handle_tools_callback(update, SimpleNamespace())
@@ -207,7 +207,7 @@ def test_cmd_tools_and_set_callback(tmp_path, monkeypatch):
         # Invalid arg -> warning, does not overwrite
         await bot.cmd_tools(update, SimpleNamespace(args=["bogus"]))
         assert bot.get_tool_mode(-100555) == "off"
-        assert "Неизвестный режим" in reply_mock.call_args.args[0]
+        assert "Unknown mode" in reply_mock.call_args.args[0]
 
         # tools:set:full callback updates pref and edits selector message
         query = SimpleNamespace(

@@ -132,7 +132,7 @@ class TestTaskLifecycle:
         bot._app.bot.edit_forum_topic.assert_awaited_with(
             chat_id=-1005641124418, message_thread_id=77, name="⏳ Deploy service"
         )
-        # Only the initial "📌 Задача: ..." message was sent to the topic; nothing sent directly to General
+        # Only the initial "📌 Task: ..." message was sent to the topic; nothing sent directly to General
         assert bot._app.bot.send_message.await_count == 1
         assert bot._app.bot.send_message.call_args.kwargs["message_thread_id"] == 77
         # Main chat buffer received the [TASK EVENT] trigger
@@ -191,7 +191,7 @@ class TestTaskLifecycle:
         assert main_call["chat_id"] == -1005641124418
         assert "message_thread_id" not in main_call
         assert main_call["disable_notification"] is False
-        assert "⏳ [Orphan task] Ждёт ответа: Need approval" in main_call["text"]
+        assert "⏳ [Orphan task] Waiting for your answer: Need approval" in main_call["text"]
 
     @pytest.mark.asyncio
     async def test_wake_main_chat_ignores_non_task_and_truncates_huge_reply(self, tmp_path):
@@ -395,7 +395,7 @@ class TestConfigAndOutOfBoxFixes:
         assert task.waiting_text_for_askq == qid
         ctx.bot.send_message.assert_awaited_once_with(
             chat_id=-1005641124418,
-            text="✏️ Напиши свой вариант:",
+            text="✏️ Type your own answer:",
             message_thread_id=77,
         )
 
@@ -1365,11 +1365,11 @@ class TestDeferredTaskDone:
         async def _turn1(prompt):
             yield RunnerEvent(
                 type=EventType.TEXT_DELTA,
-                text="Запустил два параллельных исследования. Жду результаты обоих агентов.",
+                text="Started two parallel investigations. Waiting for both agents.",
             )
             yield RunnerEvent(
                 type=EventType.RESULT,
-                text="Запустил два параллельных исследования. Жду результаты обоих агентов.",
+                text="Started two parallel investigations. Waiting for both agents.",
                 duration_ms=2000,
                 num_turns=1,
                 active_bg_tasks=2,
@@ -1412,10 +1412,10 @@ class TestDeferredTaskDone:
         task.runner._mark_bg_task_finished("a1", "call_1", "completed")
 
         async def _orphan_turn2():
-            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Первый агент готов, жду второй.")
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="First agent finished, waiting for the second.")
             yield RunnerEvent(
                 type=EventType.RESULT,
-                text="Первый агент готов, жду второй.",
+                text="First agent finished, waiting for the second.",
                 duration_ms=1000,
                 num_turns=1,
                 active_bg_tasks=1,
@@ -1431,10 +1431,10 @@ class TestDeferredTaskDone:
         task.runner._mark_bg_task_finished("a2", "call_2", "completed")
 
         async def _orphan_turn3():
-            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Финальный отчёт: баг найден и исправлен.")
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Final report: bug found and fixed.")
             yield RunnerEvent(
                 type=EventType.RESULT,
-                text="Финальный отчёт: баг найден и исправлен.",
+                text="Final report: bug found and fixed.",
                 duration_ms=3000,
                 num_turns=2,
                 active_bg_tasks=0,
@@ -1446,8 +1446,8 @@ class TestDeferredTaskDone:
         assert task.deferred_task_done is False
         assert len(main_chat.buffer) == 1
         assert "status=done" in main_chat.buffer[0]
-        assert "Финальный отчёт: баг найден и исправлен." in main_chat.buffer[0]
-        assert "Жду результаты обоих агентов" not in main_chat.buffer[0]
+        assert "Final report: bug found and fixed." in main_chat.buffer[0]
+        assert "Waiting for both agents" not in main_chat.buffer[0]
 
         # Re-running finalize on already-done orphan turn must NOT duplicate notification
         await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=True)

@@ -46,7 +46,7 @@ def _resolve_turn_state_path(work_dir: str) -> Path:
     return Path(work_dir) / "data" / "turn.json"
 
 
-# Живое состояние текущего хода — читают внешние вотчдоги (feanor_alert.sh).
+# Live state of the current turn, read by external watchdogs (feanor_alert.sh).
 TURN_STATE_PATH = _resolve_turn_state_path(os.environ.get("CLAUDE_WORK_DIR", os.getcwd()))
 
 logger = logging.getLogger(__name__)
@@ -281,7 +281,7 @@ class ClaudeTelegramBot(
         chat = chat or self._primary_chat
         chat.last_activity = time.time()
 
-    # --- Живое состояние хода для внешних вотчдогов ---
+    # --- Live turn state for external watchdogs ---
     def _write_turn_state(self, force: bool = False, chat: _ChatSession | None = None):
         now = time.time()
         chat = chat or self._primary_chat
@@ -316,7 +316,7 @@ class ClaudeTelegramBot(
         chat.turn_triggers.clear()
 
     def _mark_turn_event(self, chat: _ChatSession | None = None):
-        """Ход подал признак жизни (текст, вызов инструмента, результат)."""
+        """The turn showed a sign of life (text, tool call, tool result)."""
         chat = chat or self._primary_chat
         chat.turn_last_event = time.time()
         self._write_turn_state(chat=chat)
@@ -356,16 +356,16 @@ class ClaudeTelegramBot(
             await self._refresh_bot_topic_info(app.bot, force=True)
             # Register bot commands menu
             commands = [
-                ("clear", "Новая сессия"),
-                ("compact", "Сжать контекст"),
-                ("cancel", "Отменить текущую задачу"),
-                ("cost", "Стоимость сессии"),
-                ("model", "Сменить модель"),
-                ("restart", "Перезапуск"),
-                ("tasks", "Активные задачи (топики)"),
-                ("tools", "Вывод тулов (compact/full/off)"),
-                ("review", "Ревью контента"),
-                ("sa", "Субагент по вопросу (параллельно)"),
+                ("clear", "New session"),
+                ("compact", "Compact the context"),
+                ("cancel", "Cancel the current turn"),
+                ("cost", "Session cost"),
+                ("model", "Switch the model"),
+                ("restart", "Restart the bot"),
+                ("tasks", "Active tasks (topics)"),
+                ("tools", "Tool output (compact/full/off)"),
+                ("review", "Review content"),
+                ("sa", "Ask a subagent in parallel"),
             ]
             # Add custom commands
             for name in self._custom_commands:
@@ -487,10 +487,10 @@ class ClaudeTelegramBot(
         app.add_handler(
             MessageHandler(_RichMessageFilter(), self.handle_rich_message)
         )
-        # Неизвестные слэш-команды (не наши) → форвард в Claude как есть.
-        # Регистрируется ПОСЛЕ наших CommandHandler'ов, поэтому /clear, /review и
-        # т.п. перехватывают они, а /goal, /code-review, /loop, /schedule и любые
-        # команды Claude Code уходят в сессию (Claude Code их разворачивает сам).
+        # Unknown slash commands (not ours) are forwarded to Claude as is.
+        # Registered AFTER our CommandHandlers, so they still catch /clear, /review
+        # and the rest, while /goal, /code-review, /loop, /schedule and any other
+        # Claude Code command reaches the session (Claude Code expands it itself).
         app.add_handler(
             MessageHandler(filters.COMMAND, self.handle_text)
         )

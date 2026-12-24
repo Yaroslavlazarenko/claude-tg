@@ -229,8 +229,8 @@ class TestEventQueue:
         async for e in runner._read_until_result():
             events.append(e)
 
-        # Даже на чистом выходе (rc=0) без вывода шлём уведомление — иначе юзер
-        # залипнет на «Thinking…», которое молча исчезнет (поведение с v0.7.4).
+        # Notify even on a clean exit (rc=0) without output, otherwise the user is
+        # stuck on a "Thinking…" that silently disappears (behaviour since v0.7.4).
         assert len(events) == 1
         assert "without response" in events[0].text
         assert "rc=0" in events[0].text

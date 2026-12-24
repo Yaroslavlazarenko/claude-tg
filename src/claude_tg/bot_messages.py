@@ -85,7 +85,7 @@ class MessagesMixin:
             path = await self.media.save_photo(photo, context.bot)
         except Exception:
             logger.exception("save_photo failed")
-            await update.message.reply_text("⚠️ Не смог принять фото, пришли ещё раз.")
+            await update.message.reply_text("⚠️ Could not receive the photo, please send it again.")
             return
         if (meta := self.media.get_meta(path)):
             self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
@@ -97,7 +97,7 @@ class MessagesMixin:
         if fwd and caption:
             body = f"{fwd}:\n{caption}"
         elif fwd:
-            body = f"{fwd} (фото без подписи)"
+            body = f"{fwd} (photo without caption)"
         elif caption:
             body = caption
         else:
@@ -118,8 +118,8 @@ class MessagesMixin:
             path = await self.media.save_document(update.message.document, context.bot)
         except Exception:
             logger.exception("save_document failed")
-            name = (update.message.document.file_name if update.message.document else None) or "файл"
-            await update.message.reply_text(f"⚠️ Не смог принять «{name}», пришли ещё раз.")
+            name = (update.message.document.file_name if update.message.document else None) or "file"
+            await update.message.reply_text(f"⚠️ Could not receive «{name}», please send it again.")
             return
         if (meta := self.media.get_meta(path)):
             self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
@@ -131,7 +131,7 @@ class MessagesMixin:
         if fwd and caption:
             body = f"{fwd}:\n{caption}"
         elif fwd:
-            body = f"{fwd} (файл без подписи)"
+            body = f"{fwd} (file without caption)"
         elif caption:
             body = caption
         else:
@@ -155,7 +155,7 @@ class MessagesMixin:
             path = await self.media.save_audio(audio, context.bot)
         except Exception:
             logger.exception("save_audio failed")
-            await update.message.reply_text("⚠️ Не смог принять аудио, пришли ещё раз.")
+            await update.message.reply_text("⚠️ Could not receive the audio, please send it again.")
             return
         if (meta := self.media.get_meta(path)):
             self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
@@ -166,7 +166,7 @@ class MessagesMixin:
         hint_parts = [p for p in (getattr(audio, "performer", None), getattr(audio, "title", None)) if p]
         hint = " — ".join(hint_parts)
         logger.info(f"audio msg (chat={chat.chat_id}): hint='{hint}', caption_len={len(caption or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
-        note = "[аудиотрек]" + (f" {hint}" if hint else "")
+        note = "[audio track]" + (f" {hint}" if hint else "")
         if fwd:
             note = f"{fwd} {note}"
         body = f"{note}:\n{caption}" if caption else note

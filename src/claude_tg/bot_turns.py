@@ -104,7 +104,7 @@ class TurnsMixin:
                         await self._set_task_status_internal(
                             chat,
                             "needs_input",
-                            q_text[:220] or "Нужен выбор/ответ",
+                            q_text[:220] or "Needs a choice or an answer",
                             bot=stream.bot,
                             notify_main=True,
                         )
@@ -123,7 +123,7 @@ class TurnsMixin:
                         # User answered via inline button — start fresh message
                         await stream.start_new_message()
                     elif last_tool_name in ("Agent", "Task"):
-                        await stream.push_tool_call("✅ Субагент готов")
+                        await stream.push_tool_call("✅ Subagent finished")
                     elif self.config.verbose:
                         html = format_tool_result(event.text)
                         await stream.push_tool_result(html)
@@ -449,10 +449,10 @@ class TurnsMixin:
                 await stream.finalize()
         return got_result
 
-    # --- Orphan turns (ходы, начатые самим Claude) ---
+    # --- Orphan turns (started by Claude itself) ---
 
     async def _watch_orphan_turns(self):
-        """Доставляет в TG ходы, которые Claude начал сам, без сообщения юзера."""
+        """Deliver turns that Claude started itself, without a user message."""
         while True:
             try:
                 await asyncio.sleep(2)

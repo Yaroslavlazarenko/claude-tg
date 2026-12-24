@@ -50,15 +50,15 @@ class CallbacksMixin:
         try:
             tid = int(parts[1])
         except ValueError:
-            await query.answer("Некорректный ID задачи")
+            await query.answer("Invalid task ID")
             return
         task = self._find_task(tid)
         if task is None or not task.is_task or task.has_topic or not is_active_headless_task(task):
-            await query.answer("Задача уже остановлена")
+            await query.answer("Task already stopped")
             self._notify_bg_status()
             return
         label = (task.title or f"Task {tid}").strip()[:30]
-        await query.answer(f"⏹ Останавливаю: {label}")
+        await query.answer(f"⏹ Stopping: {label}")
         try:
             await self.close_task(tid, chat_id=task.chat_id)
         except KeyError:
@@ -93,13 +93,13 @@ class CallbacksMixin:
             self.set_tool_mode(chat_id, new_mode)
             if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
                 await chat.stream.set_tool_mode(new_mode, reply_markup=self._stream_keyboard(chat_id))
-            await query.answer(f"Тулы: {TOOL_MODE_DESCRIPTIONS[new_mode]}")
+            await query.answer(f"Tools: {new_mode} — {TOOL_MODE_DESCRIPTIONS[new_mode]}")
             return
 
         if action == "set" and len(parts) > 2:
             target = parts[2].strip().lower()
             if target not in TOOL_MODES:
-                await query.answer("Неизвестный режим")
+                await query.answer("Unknown mode")
                 return
             chat = self._get_chat(chat_id, thread_id=thread_id)
             mode = self.set_tool_mode(chat_id, target)
@@ -112,7 +112,7 @@ class CallbacksMixin:
                 )
             except Exception:
                 pass
-            await query.answer(f"Тулы: {TOOL_MODE_DESCRIPTIONS[mode]}")
+            await query.answer(f"Tools: {mode} — {TOOL_MODE_DESCRIPTIONS[mode]}")
             return
 
         await query.answer()
@@ -192,7 +192,7 @@ class CallbacksMixin:
             send_kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
             await context.bot.send_message(
                 chat_id=chat.chat_id,
-                text="✏️ Напиши свой вариант:",
+                text="✏️ Type your own answer:",
                 **send_kwargs,
             )
             return
@@ -201,7 +201,7 @@ class CallbacksMixin:
         if action == "done" and multi_select:
             selected = data.get("selected", [])
             if not selected:
-                await query.answer("Выбери хотя бы один вариант")
+                await query.answer("Pick at least one option")
                 return
             data["status"] = "answered"
             data["answer"] = selected
@@ -209,7 +209,7 @@ class CallbacksMixin:
             await query.answer("✅")
             try:
                 await query.edit_message_text(
-                    f"{data['question']}\n\n✅ Выбрано: {', '.join(selected)}"
+                    f"{data['question']}\n\n✅ Selected: {', '.join(selected)}"
                 )
             except Exception:
                 pass

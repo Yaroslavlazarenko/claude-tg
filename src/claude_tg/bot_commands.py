@@ -65,17 +65,17 @@ class CommandsMixin:
             return
         question = " ".join(context.args).strip()
         if not question:
-            await update.message.reply_text("Usage: /sa <вопрос> — субагент параллельно текущей работе")
+            await update.message.reply_text("Usage: /sa <question> — ask a subagent in parallel with the current work")
             return
         prompt = (
-            "⚡ Параллельная задача через субагента. Запусти ОТДЕЛЬНОГО субагента "
-            "(Task, subagent_type general-purpose) на вопрос ниже — НЕ прерывая и не "
-            "дожидаясь текущей работы, пусть работает параллельно. Когда субагент вернёт — "
-            "пришли результат отдельным сообщением.\n\nВопрос: " + question
+            "⚡ Parallel task for a subagent. Start a SEPARATE subagent "
+            "(Task, subagent_type general-purpose) for the question below. Do NOT interrupt "
+            "or wait for the current work, let it run in parallel. When the subagent returns, "
+            "send its result as a separate message.\n\nQuestion: " + question
         )
         chat.buffer.append(prompt)
         await self._schedule_debounce(context, chat)
-        await update.message.reply_text(f"🤖 Субагент запущен параллельно: {question[:60]}")
+        await update.message.reply_text(f"🤖 Subagent started in parallel: {question[:60]}")
 
     async def cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -114,7 +114,7 @@ class CommandsMixin:
         arg = context.args[0].strip().lower()
         if arg not in TOOL_MODES:
             await update.message.reply_text(
-                f"Неизвестный режим '{arg}'. Доступно: /tools [compact|full|off]"
+                f"Unknown mode '{arg}'. Available: /tools [compact|full|off]"
             )
             return
         mode = self.set_tool_mode(chat_id, arg)
@@ -233,9 +233,9 @@ class CommandsMixin:
         text = "\n".join(text_lines).strip()
         logger.info("Custom command /%s rc=%s out=%d err=%d", cmd, proc.returncode, len(text), len(stderr))
         if not text and not photos:
-            # Пустой вывод раньше уходил в тишину: Даня видел «ничего не пришло».
+            # Empty output used to be dropped silently and looked like "nothing came back".
             err = stderr.decode(errors="replace").strip()[-800:]
-            text = f"⚠️ /{cmd}: пустой вывод (rc={proc.returncode})" + (f"\n{err}" if err else "")
+            text = f"⚠️ /{cmd}: empty output (rc={proc.returncode})" + (f"\n{err}" if err else "")
         if text:
             # Split into 4096-char chunks for Telegram limit
             for i in range(0, len(text), 4096):

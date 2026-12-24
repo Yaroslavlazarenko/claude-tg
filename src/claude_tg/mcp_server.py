@@ -250,7 +250,7 @@ async def list_recent_uploads(limit: int = 20) -> str:
     work_dir = os.environ.get("CLAUDE_WORK_DIR", os.getcwd())
     log = ConversationLog(work_dir)
     entries = log.get_recent(limit=400, max_chars=400000)
-    by_id: dict[str, str] = {}  # file_id → строка (дедуп: приём + флаш пишут один файл)
+    by_id: dict[str, str] = {}  # file_id → line (dedup: receive and flush both log the file)
     for e in entries:
         files = e.get("files") or []
         ts = e.get("ts", "")[:19]
@@ -372,7 +372,7 @@ async def ask_user_with_buttons(
 
     # Timeout
     queue_file.unlink(missing_ok=True)
-    return "Пользователь не ответил (timeout)"
+    return "The user did not answer (timeout)"
 
 
 def _task_api_base() -> str:

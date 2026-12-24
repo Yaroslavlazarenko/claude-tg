@@ -21,7 +21,7 @@ def build_ask_text(question: str, options: list[str], selected: list[str], multi
             lines.append(f"{i}. {opt}")
     if multi_select:
         lines.append("")
-        lines.append("Жми номера чтобы отметить, потом «Готово».")
+        lines.append('Tap the numbers to select, then "Done".')
     return "\n".join(lines)
 
 
@@ -38,7 +38,7 @@ def build_ask_keyboard(qid: str, options: list[str], selected: list[str], multi_
         if len(row) >= NUMS_PER_ROW or i == len(options) - 1:
             buttons.append(row)
             row = []
-    buttons.append([InlineKeyboardButton("✏️ Другое", callback_data=f"askq:{qid}:other")])
+    buttons.append([InlineKeyboardButton("✏️ Other", callback_data=f"askq:{qid}:other")])
     if multi_select:
-        buttons.append([InlineKeyboardButton("✅ Готово", callback_data=f"askq:{qid}:done")])
+        buttons.append([InlineKeyboardButton("✅ Done", callback_data=f"askq:{qid}:done")])
     return InlineKeyboardMarkup(buttons)

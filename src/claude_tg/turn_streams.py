@@ -5,12 +5,12 @@ from .stream import TelegramStream
 
 
 class _LazyStream:
-    """Ленивый прокси TelegramStream для «сиротских» ходов (см. _watch_orphan_turns).
+    """Lazy TelegramStream proxy for orphan turns (see _watch_orphan_turns).
 
-    Реальное TG-сообщение создаётся только когда в ходе появился текст ответа:
-    тихий ход из одних tool-call'ов (pulse/wakeup по правилам молчания) не
-    оставляет в чате ничего. Tool-call'ы до первого текста буферизуются и
-    доигрываются в созданное сообщение, чтобы контекст выглядел как обычно.
+    The real Telegram message is created only once the turn produces answer text:
+    a quiet turn made of tool calls alone (a pulse or wakeup that has nothing to
+    say) leaves nothing in the chat. Tool calls before the first text are buffered
+    and replayed into the new message so it looks like any other turn.
     """
 
     _TOOL_REPLAY_LIMIT = 15
@@ -20,14 +20,14 @@ class _LazyStream:
         self._real: TelegramStream | None = None
         self._tool_lines: list[str] = []
         self._tool_mode_override: tuple[str, object] | None = None
-        # SubagentStreamer и silence-watchdog в _stream_turn ходят в stream.bot
-        # / stream.chat_id напрямую — им сообщение-плейсхолдер не нужно.
+        # SubagentStreamer and the silence watchdog in _stream_turn use stream.bot
+        # and stream.chat_id directly, so they need no placeholder message.
         self.bot = bot
         self.chat_id = chat_id
         self.message_thread_id = normalize_thread_id(message_thread_id)
 
     async def start(self):
-        return None  # создание отложено до первого текста
+        return None  # created on the first text
 
     async def _materialize(self):
         if self._real is None:

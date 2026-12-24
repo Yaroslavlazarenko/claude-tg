@@ -386,7 +386,7 @@ class ReviewHandler:
         # Multiple sources — show picker
         total_count = sum(c for _, c in available)
         buttons = [
-            [InlineKeyboardButton(f"⭐ По приоритету ({total_count})", callback_data=f"{CB_PREFIX}src:_priority")]
+            [InlineKeyboardButton(f"⭐ By priority ({total_count})", callback_data=f"{CB_PREFIX}src:_priority")]
         ]
         for source, count in available:
             buttons.append(
@@ -453,7 +453,7 @@ class ReviewHandler:
                 session.build_mixed_queue(sources)
                 self._save_session()
                 await query.edit_message_text(
-                    f"⭐ <b>По приоритету</b> — {session.remaining} items",
+                    f"⭐ <b>By priority</b> — {session.remaining} items",
                     parse_mode=ParseMode.HTML,
                 )
                 await self._send_current(context.bot, chat_id)

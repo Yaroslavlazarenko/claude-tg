@@ -70,7 +70,7 @@ class MaintenanceMixin:
         if result.updated:
             logger.info("claude-agent-sdk auto-updated: %s -> %s", result.old_version, result.new_version)
             if self.config.claude_update_notify and self._app:
-                msg = f"⬆️ claude-agent-sdk обновился: {result.old_version} → {result.new_version} (перезапуск…)"
+                msg = f"⬆️ claude-agent-sdk updated: {result.old_version} → {result.new_version} (restarting…)"
                 try:
                     await self._app.bot.send_message(
                         chat_id=self.config.chat_id,
@@ -85,7 +85,7 @@ class MaintenanceMixin:
         return "up_to_date"
 
     async def _watch_claude_updates(self):
-        """Периодически проверяет и подтягивает обновления claude-agent-sdk."""
+        """Periodically check for and install claude-agent-sdk updates."""
         interval = self.config.claude_update_interval
         if interval <= 0:
             return
@@ -108,7 +108,7 @@ class MaintenanceMixin:
             await asyncio.sleep(next_sleep)
 
     async def _watch_stale_sessions(self, interval: float = 60.0):
-        """Периодически останавливает idle-сессии со stale MCP или истёкшим idle TTL."""
+        """Periodically stop idle sessions with a stale MCP server or an expired idle TTL."""
         while not self._shutting_down:
             try:
                 await asyncio.sleep(interval)

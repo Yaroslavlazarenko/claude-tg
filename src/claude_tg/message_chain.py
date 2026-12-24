@@ -2,14 +2,14 @@
 
 TOOL_MODES = ("compact", "full", "off")
 _TOOL_MODE_LABELS = {
-    "compact": "🔽 Тулы: компакт",
-    "full": "🔼 Тулы: все",
-    "off": "🙈 Тулы: скрыть",
+    "compact": "🔽 Tools: compact",
+    "full": "🔼 Tools: full",
+    "off": "🙈 Tools: off",
 }
 TOOL_MODE_DESCRIPTIONS = {
-    "compact": "компакт (счётчик + последний тул)",
-    "full": "все (полный список тулов)",
-    "off": "скрыть (без строк тулов)",
+    "compact": "counter + latest tool",
+    "full": "every tool call",
+    "off": "no tool lines",
 }
 
 

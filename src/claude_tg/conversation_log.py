@@ -190,7 +190,7 @@ class ConversationLog:
         for e in entries:
             role = e.get("role", "?")
             if role in ("upload", "receipt"):
-                continue  # служебные записи (file_id, итог хода), не для контекста
+                continue  # service records (file_id, turn outcome), not for the context
             text = e.get("text", "")
             ts = e.get("ts", "")
             time_str = ""

@@ -11,7 +11,7 @@ def _format_forward_origin(message) -> str | None:
     Telegram strips the original `text`/`caption` of a forwarded post and
     delivers it on the user's incoming message — but without provenance
     Feanor can't tell the post apart from the user's own words. This adds
-    an explicit prefix so Claude sees: "📨 Переслано из «X»: …".
+    an explicit prefix so Claude sees: "📨 Forwarded from «X»: …".
     """
     origin = getattr(message, "forward_origin", None)
     if origin is not None:
@@ -19,29 +19,29 @@ def _format_forward_origin(message) -> str | None:
         if t == MessageOriginType.USER:
             u = origin.sender_user
             who = u.full_name or u.username or "user"
-            return f"📨 Переслано от {who}"
+            return f"📨 Forwarded from {who}"
         if t == MessageOriginType.HIDDEN_USER:
-            return f"📨 Переслано от {origin.sender_user_name}"
+            return f"📨 Forwarded from {origin.sender_user_name}"
         if t == MessageOriginType.CHAT:
             c = origin.sender_chat
-            return f"📨 Переслано из «{c.title or c.username or 'chat'}»"
+            return f"📨 Forwarded from «{c.title or c.username or 'chat'}»"
         if t == MessageOriginType.CHANNEL:
             c = origin.chat
             title = c.title or c.username or "channel"
             mid = origin.message_id
             if c.username and mid:
-                return f"📨 Переслано из канала «{title}» (https://t.me/{c.username}/{mid})"
-            return f"📨 Переслано из канала «{title}»"
-        return "📨 Переслано"
+                return f"📨 Forwarded from channel «{title}» (https://t.me/{c.username}/{mid})"
+            return f"📨 Forwarded from channel «{title}»"
+        return "📨 Forwarded"
     # Legacy fallback (pre-PTB-22 wire format, defensive)
     if getattr(message, "forward_from", None):
         u = message.forward_from
-        return f"📨 Переслано от {u.full_name or u.username or 'user'}"
+        return f"📨 Forwarded from {u.full_name or u.username or 'user'}"
     if getattr(message, "forward_from_chat", None):
         c = message.forward_from_chat
-        return f"📨 Переслано из «{c.title or c.username or 'chat'}»"
+        return f"📨 Forwarded from «{c.title or c.username or 'chat'}»"
     if getattr(message, "forward_sender_name", None):
-        return f"📨 Переслано от {message.forward_sender_name}"
+        return f"📨 Forwarded from {message.forward_sender_name}"
     return None
 
 

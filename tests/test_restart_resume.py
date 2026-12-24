@@ -147,7 +147,7 @@ class TestRestartResumePersistence:
 
         bot = _make_bot(tmp_path)
         main_chat = bot._get_chat(-1005641124418)
-        main_chat.buffer.append("что там")
+        main_chat.buffer.append("what is new")
 
         failing_stream = _FakeStream(message_id=999)
 
@@ -176,7 +176,7 @@ class TestRestartResumePersistence:
         task.runner.is_processing = True
         task.stream = _FakeStream(message_id=912, text="🔧 Bash(systemctl restart)")
         task.current_activity = "Bash(systemctl restart)"
-        task.last_prompt = "Перезапусти бота"
+        task.last_prompt = "Restart the bot"
 
         saved = await bot._save_and_mark_restarting_sessions(bot=bot._app.bot, edit_messages=True)
         assert len(saved) == 1
@@ -188,7 +188,7 @@ class TestRestartResumePersistence:
         assert kwargs["chat_id"] == -1005641124418
         assert kwargs["message_id"] == 912
         assert kwargs["reply_markup"] is None
-        assert "♻️ Бот перезапускается" in kwargs["text"]
+        assert "♻️ Bot is restarting" in kwargs["text"]
 
 
 class TestRestartResumeOnInit:
@@ -210,7 +210,7 @@ class TestRestartResumeOnInit:
                 "stream_message_id": 1001,
                 "msg_text": "🔧 Bash(systemctl restart)",
                 "last_tool_summary": "Bash(systemctl restart)",
-                "last_prompt": "Обнови и перезапусти",
+                "last_prompt": "Update and restart",
                 "ts": now,
                 "resume_attempts": 0,
                 "msg_cleaned": False,
@@ -221,7 +221,7 @@ class TestRestartResumeOnInit:
                 "stream_message_id": 1002,
                 "msg_text": "🔧 Bash(pytest)",
                 "last_tool_summary": "Bash(pytest)",
-                "last_prompt": "Прогони тесты",
+                "last_prompt": "Run the tests",
                 "ts": now,
                 "resume_attempts": 1,
                 "msg_cleaned": True,
@@ -241,7 +241,7 @@ class TestRestartResumeOnInit:
         edit_kwargs = bot._app.bot.edit_message_text.call_args.kwargs
         assert edit_kwargs["message_id"] == 1001
         assert edit_kwargs["reply_markup"] is None
-        assert "♻️ Прервано перезапуском" in edit_kwargs["text"]
+        assert "♻️ Interrupted by a restart" in edit_kwargs["text"]
 
         # Both General and Task received [RESTART RESUME] trigger via _schedule_debounce
         assert len(main_chat.buffer) == 1

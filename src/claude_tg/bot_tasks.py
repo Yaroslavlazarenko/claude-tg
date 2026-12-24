@@ -110,9 +110,9 @@ class TasksMixin:
         link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username) if task.has_topic else ""
         tail = f"\n{link}" if link else ""
         if status == "needs_input":
-            msg = f"⏳ [{label}] Ждёт ответа: {snippet}{tail}" if snippet else f"⏳ [{label}] Ждёт ответа{tail}"
+            msg = f"⏳ [{label}] Waiting for your answer: {snippet}{tail}" if snippet else f"⏳ [{label}] Waiting for your answer{tail}"
         else:
-            msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] готово{tail}"
+            msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] done{tail}"
         try:
             await tg_bot.send_message(
                 chat_id=task.chat_id,
@@ -432,7 +432,7 @@ class TasksMixin:
                 await self._app.bot.send_message(
                     chat_id=target_cid,
                     message_thread_id=tid,
-                    text=f"📌 Задача: {prompt.strip()[:3500]}",
+                    text=f"📌 Task: {prompt.strip()[:3500]}",
                     disable_web_page_preview=True,
                 )
             task.buffer.append(prompt.strip())
@@ -463,7 +463,7 @@ class TasksMixin:
             await self._app.bot.send_message(
                 chat_id=task.chat_id,
                 message_thread_id=task.thread_id,
-                text=f"📨 От главного чата: {text[:3500]}",
+                text=f"📨 From the main chat: {text[:3500]}",
                 disable_web_page_preview=True,
             )
         task.buffer.append(text)
@@ -700,9 +700,9 @@ class TasksMixin:
             return
         tasks = self.list_tasks_data(include_closed=False)
         if not tasks:
-            await update.message.reply_text("Нет активных задач.")
+            await update.message.reply_text("No active tasks.")
             return
-        lines = ["📋 Активные задачи:"]
+        lines = ["📋 Active tasks:"]
         for t in tasks:
             st = t.get("status") or "idle"
             icon = _TASK_STATUS_ICONS.get(st, "⚪")

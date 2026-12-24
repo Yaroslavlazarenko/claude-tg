@@ -407,7 +407,7 @@ class TestHandlerReplyWiring:
         })
         await bot.handle_audio(u_audio, ctx)
         assert chat.buffer == [
-            "[Replying to your previous message:\nWhich track?]\n\n[аудиотрек] Artist — Song"
+            "[Replying to your previous message:\nWhich track?]\n\n[audio track] Artist — Song"
         ]
 
     @pytest.mark.asyncio
@@ -505,7 +505,7 @@ class TestHandlerReplyWiring:
         chat = bot._get_chat(123)
         assert chat.buffer == [
             "[Replying to your previous message:\nWhat source are you referring to?]\n\n"
-            "📨 Переслано от External Author:\nForwarded snippet"
+            "📨 Forwarded from External Author:\nForwarded snippet"
         ]
 
     @pytest.mark.asyncio

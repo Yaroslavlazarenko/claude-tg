@@ -1,12 +1,12 @@
-"""Live-стрим прогресса субагентов в ОТДЕЛЬНЫЕ Telegram-сообщения.
+"""Live progress of subagents in SEPARATE Telegram messages.
 
-Каждый запуск Task/Agent получает своё сообщение, которое обновляется шагами
-субагента. Шаги читаются из транскрипта субагента
-projects/-root/<session>/subagents/agent-<agentId>.jsonl, который привязывается
-к запуску через agent-<agentId>.meta.json (поле toolUseId == tool_use_id Agent).
+Every Task/Agent launch gets its own message, updated with the subagent's steps.
+Steps are read from the subagent transcript
+projects/-root/<session>/subagents/agent-<agentId>.jsonl, which is matched to the
+launch through agent-<agentId>.meta.json (toolUseId == the Agent's tool_use_id).
 
-Изолирован от основного стрима: один экземпляр на турн, по asyncio.Task на
-субагента; ошибки глотаются, чтобы никогда не уронить основной ответ.
+Isolated from the main stream: one instance per turn, one asyncio.Task per
+subagent; errors are swallowed so they can never break the main answer.
 """
 import asyncio
 import glob
@@ -28,8 +28,8 @@ PROJ = _project_dir()
 _ICON = {"Bash": "▶️", "Read": "📄", "Write": "✏️", "Edit": "✏️",
          "Grep": "🔎", "Glob": "🔎", "Task": "🤖", "Agent": "🤖",
          "WebFetch": "🌐", "TodoWrite": "📝"}
-_MAX_STEPS = 8        # последние N шагов в сообщении
-_EDIT_EVERY = 2.0     # не чаще раза в N сек (Telegram rate limit)
+_MAX_STEPS = 8        # last N steps shown in the message
+_EDIT_EVERY = 2.0     # at most once every N seconds (Telegram rate limit)
 _POLL = 1.0
 _FIND_TIMEOUT = 15
 
@@ -53,18 +53,11 @@ def _step_line(block: dict) -> str:
 
 
 def _plural_steps(n: int) -> str:
-    n10, n100 = n % 10, n % 100
-    if n10 == 1 and n100 != 11:
-        w = "шаг"
-    elif 2 <= n10 <= 4 and not 12 <= n100 <= 14:
-        w = "шага"
-    else:
-        w = "шагов"
-    return f"{n} {w}"
+    return f"{n} step" if n == 1 else f"{n} steps"
 
 
 async def _find_agent_file(tool_use_id: str, project_dir: str | None = None) -> str | None:
-    """Найти agent-<id>.jsonl по toolUseId в meta.json (поллинг)."""
+    """Find agent-<id>.jsonl by toolUseId in meta.json (polling)."""
     base = project_dir or PROJ
     deadline = time.monotonic() + _FIND_TIMEOUT
     while time.monotonic() < deadline:
@@ -79,8 +72,8 @@ async def _find_agent_file(tool_use_id: str, project_dir: str | None = None) -> 
 
 
 def _ingest(chunk: str, steps: list[str], prev_final: str) -> str:
-    """Распарсить кусок транскрипта субагента: добавить шаги, вернуть последний
-    осмысленный текст (финальный вывод субагента)."""
+    """Parse a chunk of the subagent transcript: append steps, return the last
+    meaningful text (the subagent's final output)."""
     final = prev_final
     for line in chunk.splitlines():
         line = line.strip()
@@ -101,7 +94,7 @@ def _ingest(chunk: str, steps: list[str], prev_final: str) -> str:
 
 
 class SubagentStreamer:
-    """Один экземпляр на турн. Стримит субагентов в отдельные сообщения."""
+    """One instance per turn. Streams subagents into separate messages."""
 
     def __init__(self, bot, chat_id, message_thread_id: int | None = None, work_dir: str | None = None):
         self.bot = bot
@@ -115,7 +108,7 @@ class SubagentStreamer:
         if not tool_use_id or tool_use_id in self._tasks:
             return
         self._tasks[tool_use_id] = asyncio.create_task(
-            self._run(tool_use_id, description or "субагент", agent_type or ""))
+            self._run(tool_use_id, description or "subagent", agent_type or ""))
 
     async def finish(self, tool_use_id: str):
         t = self._tasks.pop(tool_use_id, None)
@@ -134,10 +127,10 @@ class SubagentStreamer:
         return tool_use_id in self._tasks
 
     async def _edit(self, mid: int, header: str, steps: list[str], done: bool, final_text: str = ""):
-        body = "\n".join(steps[-_MAX_STEPS:]) if steps else "⏳ работает…"
+        body = "\n".join(steps[-_MAX_STEPS:]) if steps else "⏳ working…"
         tail = ""
         if done:
-            tail = f"\n✅ <b>готов</b> · {_plural_steps(len(steps))}"
+            tail = f"\n✅ <b>done</b> · {_plural_steps(len(steps))}"
             if final_text:
                 tail += f"\n💬 {html.escape(final_text[:120])}"
         try:
@@ -149,13 +142,13 @@ class SubagentStreamer:
             pass
 
     async def _run(self, tool_use_id, desc, atype):
-        header = f"🤖 <b>Субагент</b>: {html.escape(desc)}"
+        header = f"🤖 <b>Subagent</b>: {html.escape(desc)}"
         if atype:
             header += f" <i>[{html.escape(atype)}]</i>"
         try:
             kwargs = {"message_thread_id": self.message_thread_id} if self.message_thread_id else {}
             msg = await self.bot.send_message(
-                self.chat_id, f"{header}\n⏳ запуск…",
+                self.chat_id, f"{header}\n⏳ starting…",
                 parse_mode="HTML", disable_web_page_preview=True,
                 **kwargs)
         except Exception:
@@ -187,7 +180,7 @@ class SubagentStreamer:
                         await self._edit(mid, header, steps, False)
                 await asyncio.sleep(_POLL)
         except asyncio.CancelledError:
-            # дочитать хвост — финальный вывод субагента мог прийти в последний миг
+            # read the tail: the final output may have arrived at the last moment
             try:
                 with open(path, encoding="utf-8", errors="ignore") as f:
                     f.seek(pos)

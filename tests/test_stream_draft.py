@@ -67,13 +67,13 @@ def test_text_streams_as_draft_and_persists_once():
         bot = FakeBot()
         s = TelegramStream(bot, 42, update_interval=0)
         await s.start()
-        await s.push_text("Привет")
-        assert bot.calls[-1][1]["rich_message"]["markdown"].startswith("Привет")
+        await s.push_text("Héllo")
+        assert bot.calls[-1][1]["rich_message"]["markdown"].startswith("Héllo")
         await s.finalize(footer="⏱ 1s")
         await s.finalize(cancelled=True)  # second finalize must not duplicate
         finals = [kw for m, kw in bot.calls if m == "sendRichMessage"]
         assert len(finals) == 1
-        assert "Привет" in finals[0]["rich_message"]["markdown"]
+        assert "Héllo" in finals[0]["rich_message"]["markdown"]
         assert "⏱ 1s" in finals[0]["rich_message"]["markdown"]
     asyncio.run(run())
 
@@ -84,10 +84,10 @@ def test_split_marker_persists_first_part_and_new_draft():
         s = TelegramStream(bot, 42, update_interval=0)
         await s.start()
         first = s.draft_id
-        await s.push_text("один===MSG===два")
+        await s.push_text("öne===MSG===twö")
         await s.finalize()
         finals = [kw["rich_message"]["markdown"] for m, kw in bot.calls if m == "sendRichMessage"]
-        assert finals == ["один", "два"]
+        assert finals == ["öne", "twö"]
         assert s.draft_id != first and s.owns_draft(first)
     asyncio.run(run())
 

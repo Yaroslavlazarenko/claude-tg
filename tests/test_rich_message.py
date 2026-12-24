@@ -95,6 +95,6 @@ async def test_handle_rich_message_queues_with_forward_prefix():
     })
     await bot.handle_rich_message(u, MagicMock())
     assert len(chat.buffer) == 1
-    assert chat.buffer[0].startswith("📨 Переслано от Neurological:\n")
+    assert chat.buffer[0].startswith("📨 Forwarded from Neurological:\n")
     assert "### Debug" in chat.buffer[0]
     bot._schedule_debounce.assert_awaited_once()

@@ -42,7 +42,7 @@ def _make_fake_task(
     tid: int = 900_000_001,
     *,
     chat_id: int = 12345,
-    title: str = "Мова+: commit + migrations",
+    title: str = "Möva+: commit + migrations",
     has_topic: bool = False,
     is_task: bool = True,
     status: str = "working",
@@ -122,26 +122,26 @@ class TestFormatting:
         now = 1_700_000_130.0
         t1 = _make_fake_task(
             900_000_001,
-            title="Мова+: commit + migrations",
+            title="Möva+: commit + migrations",
             current_activity="pytest",
             turn_started=now - 130,
         )
         text, markup, _ = build_status_message([t1], now=now)
-        assert text == "⚙️ В фоне: 1\n• Мова+: commit + migrations — pytest (2m 10s)"
+        assert text == "⚙️ Background: 1\n• Möva+: commit + migrations — pytest (2m 10s)"
         assert len(markup.inline_keyboard) == 1
-        assert markup.inline_keyboard[0][0].text == "⏹ Стоп"
+        assert markup.inline_keyboard[0][0].text == "⏹ Stop"
         assert markup.inline_keyboard[0][0].callback_data == "stop_bg:900000001"
 
         t2 = _make_fake_task(
             900_000_002,
-            title="claude-tg: индикатор фона",
+            title="claude-tg: background indicator",
             current_activity="Edit bot.py",
             turn_started=now - 15,
         )
         text2, markup2, _ = build_status_message([t1, t2], now=now)
-        assert "⚙️ В фоне: 2" in text2
-        assert "• Мова+: commit + migrations — pytest (2m 10s)" in text2
-        assert "• claude-tg: индикатор фона — Edit bot.py (15s)" in text2
+        assert "⚙️ Background: 2" in text2
+        assert "• Möva+: commit + migrations — pytest (2m 10s)" in text2
+        assert "• claude-tg: background indicator — Edit bot.py (15s)" in text2
         assert len(markup2.inline_keyboard) == 1
         assert len(markup2.inline_keyboard[0]) == 2
         assert markup2.inline_keyboard[0][0].callback_data == "stop_bg:900000001"
@@ -158,7 +158,7 @@ class TestFormatting:
             turn_started=now - 45,
         )
         text, _, _ = build_status_message([t_bg], now=now)
-        assert "ждёт субагентов (2)" in text
+        assert "waiting for subagents (2)" in text
         assert "(45s)" in text
 
         many = [
@@ -172,7 +172,7 @@ class TestFormatting:
         ]
         long_text, long_markup, _ = build_status_message(many, now=now)
         assert len(long_text) <= 4000
-        assert "… и ещё " in long_text
+        assert "… and " in long_text
         total_buttons = sum(len(row) for row in long_markup.inline_keyboard)
         assert total_buttons <= 6
 
@@ -222,7 +222,7 @@ class TestBgStatusIndicator:
         kwargs = bot.send_message.await_args.kwargs
         assert kwargs["chat_id"] == 12345
         assert kwargs["disable_notification"] is True
-        assert "⚙️ В фоне: 1" in kwargs["text"]
+        assert "⚙️ Background: 1" in kwargs["text"]
         assert "Task A" in kwargs["text"]
         assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "stop_bg:900000001"
         assert indicator.message_id == 501
@@ -686,7 +686,7 @@ class TestBotBgStatusIntegration:
             answer=AsyncMock(),
         )
         await bot.handle_stop_bg_callback(SimpleNamespace(callback_query=query2), ctx)
-        query2.answer.assert_awaited_once_with("Задача уже остановлена")
+        query2.answer.assert_awaited_once_with("Task already stopped")
 
     @pytest.mark.asyncio
     async def test_stop_bg_callback_ignores_unauthorized_user(self, tmp_path):

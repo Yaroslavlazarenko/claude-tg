@@ -725,7 +725,7 @@ class ClaudeRunner:
 
     async def _build_options(self) -> ClaudeAgentOptions:
         """Build ClaudeAgentOptions preserving header proxy, permissions, and settings."""
-        # IS_SANDBOX=1 разрешает bypassPermissions под root.
+        # IS_SANDBOX=1 allows bypassPermissions when running as root.
         proc_env = {"IS_SANDBOX": "1", **self.env_overrides}
         upstream_base = (
             proc_env.get("ANTHROPIC_BASE_URL")
@@ -977,9 +977,9 @@ class ClaudeRunner:
             except asyncio.QueueEmpty:
                 break
         if drained:
-            # Сюда попадать не должны: сиротские ходы забирает _watch_orphan_turns
-            # в bot.py. Если видишь это в логе — события чьего-то хода потеряны.
-            logger.warning("Drained %d pending queue items (потерянный вывод хода?)", drained)
+            # Should not happen: _watch_orphan_turns picks up orphan turns.
+            # If this shows up in the log, some turn lost its events.
+            logger.warning("Drained %d pending queue items (lost turn output?)", drained)
 
     def has_pending_events(self) -> bool:
         """Check if there are pending events in the queue (from mid-turn injections)."""

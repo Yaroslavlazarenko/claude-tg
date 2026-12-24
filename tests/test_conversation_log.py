@@ -10,8 +10,8 @@ class TestConversationLog:
     def test_writes_jsonl_and_markdown_transcript(self, tmp_path):
         log = ConversationLog(str(tmp_path))
         log.log_upload({"file_id": "f1", "filename": "doc.pdf", "kind": "document"})
-        log.log_user("Привет, глянь файл", files=[{"file_id": "f1", "filename": "doc.pdf", "kind": "document"}])
-        log.log_assistant("Готово, проверил doc.pdf.")
+        log.log_user("Héllo, look at the file", files=[{"file_id": "f1", "filename": "doc.pdf", "kind": "document"}])
+        log.log_assistant("Done, checked doc.pdf.")
         log.log_receipt(["t1"], ok=True, reply="done")
         log.log_direct("Backup finished", source="cron")
 
@@ -20,10 +20,10 @@ class TestConversationLog:
 
         md_text = log.markdown_path.read_text(encoding="utf-8")
         assert "👤 user" in md_text
-        assert "Привет, глянь файл" in md_text
+        assert "Héllo, look at the file" in md_text
         assert "[files: doc.pdf]" in md_text
         assert "🤖 assistant" in md_text
-        assert "Готово, проверил doc.pdf." in md_text
+        assert "Done, checked doc.pdf." in md_text
         assert "📢 direct [cron]" in md_text
         # Service records should not clutter chat_history.md
         assert "receipt" not in md_text
@@ -34,20 +34,20 @@ class TestConversationLog:
         data_dir.mkdir()
         jsonl_path = data_dir / "conversation_log.jsonl"
         jsonl_path.write_text(
-            json.dumps({"role": "user", "text": "Старый вопрос про котёл", "ts": "2026-11-10T12:00:00+00:00"}, ensure_ascii=False)
+            json.dumps({"role": "user", "text": "Old question about the bøiler", "ts": "2026-11-10T12:00:00+00:00"}, ensure_ascii=False)
             + "\n"
-            + json.dumps({"role": "assistant", "text": "Ошибка LP решается вентилем", "ts": "2026-11-10T12:01:00+00:00"}, ensure_ascii=False)
+            + json.dumps({"role": "assistant", "text": "The LP error is fixed with the valve", "ts": "2026-11-10T12:01:00+00:00"}, ensure_ascii=False)
             + "\n",
             encoding="utf-8",
         )
 
         log = ConversationLog(str(tmp_path))
-        log.log_user("Новый вопрос")
+        log.log_user("New question")
 
         md_text = log.markdown_path.read_text(encoding="utf-8")
-        assert "Старый вопрос про котёл" in md_text
-        assert "Ошибка LP решается вентилем" in md_text
-        assert "Новый вопрос" in md_text
+        assert "Old question about the bøiler" in md_text
+        assert "The LP error is fixed with the valve" in md_text
+        assert "New question" in md_text
 
 
 class TestChatHistorySkillInstall:

@@ -29,7 +29,7 @@ class MediaHandler:
 
     @staticmethod
     async def _get_file(file_id: str, bot, attempts: int = 3):
-        """bot.get_file с ретраями — getFile часто транзиентно падает по сети."""
+        """bot.get_file with retries: getFile often fails transiently on the network."""
         for attempt in range(attempts):
             try:
                 return await bot.get_file(file_id)
