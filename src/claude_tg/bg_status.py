@@ -182,7 +182,8 @@ def _task_activity_text(
         seconds = mono - since
     else:  # turns that Claude starts itself report no first step, so the turn's age is the limit
         turn_age = (time.time() if now is None else now) - (turn_started or task.turn_started or task.last_activity)
-        seconds = min(turn_age, mono - task.activity_since)
+        # Without a first step (0.0) the clock itself would count: the time since the computer was started
+        seconds = min(turn_age, mono - task.activity_since) if task.activity_since else turn_age
     details = format_elapsed(seconds)
     if beside:
         details += f"; {_work_text(beside)}"

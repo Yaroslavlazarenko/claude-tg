@@ -191,6 +191,14 @@ class TestFormatting:
         assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=True, status="closed")) is False
 
 
+    def test_time_of_a_turn_without_a_known_step_on_a_fresh_machine(self):
+        """The monotonic clock starts with the computer: 40 s after that it says nothing about the task."""
+        task = _make_fake_task(77, title="Task A", is_processing=True, current_activity="Read", turn_started=1000.0)
+        assert not task.activity_since
+        text, _, _ = build_status_message([task], now=1130.0, now_mono=40.0)
+        assert text.endswith("(2m 10s)")
+
+
 class TestBgStatusIndicator:
     @pytest.mark.asyncio
     async def test_create_no_duplicate_throttled_edit_and_autodelete(self, tmp_path):
