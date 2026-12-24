@@ -1051,6 +1051,7 @@ class TestCloseTaskCleanupAndContracts:
                 req = (
                     f"POST /tasks/77/close HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{port}\r\n"
+                    f"Authorization: Bearer {bot.config.api_token}\r\n"
                     f"Content-Type: application/json\r\n"
                     f"Content-Length: {len(raw)}\r\n\r\n"
                 ).encode("ascii") + raw
