@@ -342,6 +342,67 @@ async def ask_user_with_buttons(
     return "Пользователь не ответил (timeout)"
 
 
+def _task_api_base() -> str:
+    port = os.environ.get("CLAUDE_TG_TRIGGER_PORT", "9357").strip() or "9357"
+    return f"http://127.0.0.1:{port}"
+
+
+def _task_api_request_sync(method: str, path: str, payload: dict | None = None, timeout: float = 20.0) -> str:
+    import urllib.error
+    import urllib.request
+
+    url = _task_api_base() + path
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        return json.dumps({"error": f"HTTP {e.code}: {body}"}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+
+@mcp.tool()
+async def create_task(title: str, prompt: str, work_dir: str = "") -> str:
+    """Create a new parallel Task (Telegram forum topic with its own Claude Code session) and start it immediately."""
+    payload = {"title": title, "prompt": prompt}
+    if work_dir:
+        payload["work_dir"] = work_dir
+    return await asyncio.to_thread(_task_api_request_sync, "POST", "/tasks", payload)
+
+
+@mcp.tool()
+async def list_tasks() -> str:
+    """List all active Tasks (forum topics) with their status, current activity, and thread_id."""
+    return await asyncio.to_thread(_task_api_request_sync, "GET", "/tasks")
+
+
+@mcp.tool()
+async def get_task_status(thread_id: int) -> str:
+    """Read live progress and recent events of a running or idle Task by its thread_id."""
+    return await asyncio.to_thread(_task_api_request_sync, "GET", f"/tasks/{int(thread_id)}")
+
+
+@mcp.tool()
+async def message_task(thread_id: int, message: str) -> str:
+    """Send a follow-up message or instruction into an existing Task (forum topic)."""
+    return await asyncio.to_thread(
+        _task_api_request_sync,
+        "POST",
+        f"/tasks/{int(thread_id)}/message",
+        {"message": message},
+    )
+
+
+@mcp.tool()
+async def close_task(thread_id: int) -> str:
+    """Stop a Task's Claude Code session and close/archive its Telegram forum topic."""
+    return await asyncio.to_thread(_task_api_request_sync, "POST", f"/tasks/{int(thread_id)}/close", {})
+
+
 def main():
     mcp.run()
 

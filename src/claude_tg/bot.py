@@ -7,6 +7,7 @@ import sys
 import time
 import asyncio
 import logging
+from collections import deque
 from pathlib import Path
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -192,17 +193,52 @@ class _RichMessageFilter(filters.MessageFilter):
         return api_kwargs.get("rich_message") is not None
 
 
-class _ChatSession:
-    """Per-chat Claude Code session, stream, and debounce/injection state."""
+def normalize_thread_id(thread_id: int | None) -> int | None:
+    """Normalize Telegram forum thread_id (General topic 1/0/None -> None)."""
+    if not thread_id:
+        return None
+    tid = int(thread_id)
+    return None if tid <= 1 else tid
 
-    def __init__(self, chat_id: int, config: Config):
+
+class _ChatSession:
+    """Per-chat or per-forum-topic Claude Code session, stream, and state."""
+
+    def __init__(
+        self,
+        chat_id: int,
+        config: Config,
+        *,
+        thread_id: int | None = None,
+        title: str = "",
+        work_dir: str | None = None,
+    ):
         self.chat_id = chat_id
-        session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
+        self.thread_id: int | None = normalize_thread_id(thread_id)
+        self.title: str = title
+        self.work_dir: str = work_dir or config.work_dir
+        self.status: str = "idle"  # idle | running | closed
+        self.current_activity: str = ""
+        self.last_prompt: str = ""
+        self.last_reply: str = ""
+        self.recent_events: deque[str] = deque(maxlen=40)
+
+        if self.thread_id is not None:
+            session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}_{self.thread_id}.json"
+            env_overrides = {
+                "TELEGRAM_CHAT_ID": str(chat_id),
+                "TELEGRAM_THREAD_ID": str(self.thread_id),
+                "CLAUDE_TG_IS_TASK": "1",
+            }
+        else:
+            session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
+            env_overrides = {"TELEGRAM_CHAT_ID": str(chat_id)} if chat_id else None
+
         self.runner = ClaudeRunner(
-            work_dir=config.work_dir,
+            work_dir=self.work_dir,
             model=config.model,
             max_budget=config.max_budget,
-            env_overrides={"TELEGRAM_CHAT_ID": str(chat_id)} if chat_id else None,
+            env_overrides=env_overrides,
             session_state_path=session_state_path,
         )
         self.stream: TelegramStream | None = None
@@ -232,6 +268,34 @@ class _ChatSession:
         # Asking queue (for ask_user_with_buttons "Other" text input)
         self.waiting_text_for_askq: str | None = None
 
+    @property
+    def is_task(self) -> bool:
+        return self.thread_id is not None
+
+    def record_event(self, kind: str, detail: str) -> None:
+        ts = time.strftime("%H:%M:%S", time.gmtime())
+        clean = (detail or "").replace("\n", " ").strip()[:240]
+        self.recent_events.append(f"[{ts}] {kind}: {clean}" if clean else f"[{ts}] {kind}")
+
+    def to_status_dict(self, include_events: bool = False) -> dict:
+        data = {
+            "chat_id": self.chat_id,
+            "thread_id": self.thread_id,
+            "title": self.title or (f"Task {self.thread_id}" if self.thread_id else "Main"),
+            "work_dir": self.work_dir,
+            "status": "running" if self.runner.is_processing else self.status,
+            "is_processing": self.runner.is_processing,
+            "session_id": self.runner.session_id,
+            "last_activity": self.last_activity,
+            "current_activity": self.current_activity,
+            "last_prompt": self.last_prompt[:500],
+            "last_reply": self.last_reply[:1000],
+            "session_cost_usd": round(self.session_cost, 4),
+        }
+        if include_events:
+            data["recent_events"] = list(self.recent_events)
+        return data
+
 
 class ClaudeTelegramBot:
     """Main bot class — ties all components together."""
@@ -247,8 +311,11 @@ class ClaudeTelegramBot:
         self._claude_updater_task: asyncio.Task | None = None
 
         self._chats: dict[int, _ChatSession] = {}
+        self._tasks: dict[tuple[int, int], _ChatSession] = {}
+        self._tasks_state_path = Path(config.work_dir) / "data" / "tasks.json"
         for cid in config.get_allowed_chat_ids():
             self._chats[cid] = _ChatSession(cid, config)
+        self._load_tasks_state()
 
         # Custom commands from commands/ directory
         self._custom_commands: dict[str, str] = self._discover_custom_commands()
@@ -268,11 +335,87 @@ class ClaudeTelegramBot:
         self._asking_queue_dir = Path(config.work_dir) / "data" / "asking_queue"
         self._asking_queue_dir.mkdir(parents=True, exist_ok=True)
 
-    def _get_chat(self, chat_id: int | None = None) -> _ChatSession:
+    def _load_tasks_state(self) -> None:
+        if not self._tasks_state_path.is_file():
+            return
+        try:
+            items = json.loads(self._tasks_state_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning("Failed to load tasks state: %s", e)
+            return
+        if not isinstance(items, list):
+            return
+        for item in items:
+            try:
+                cid = int(item["chat_id"])
+                tid = normalize_thread_id(item.get("thread_id"))
+                if not tid:
+                    continue
+                session = _ChatSession(
+                    cid,
+                    self.config,
+                    thread_id=tid,
+                    title=str(item.get("title") or ""),
+                    work_dir=item.get("work_dir") or self.config.work_dir,
+                )
+                session.status = str(item.get("status") or "idle")
+                session.last_prompt = str(item.get("last_prompt") or "")
+                session.last_reply = str(item.get("last_reply") or "")
+                session.last_activity = float(item.get("last_activity") or time.time())
+                self._tasks[(cid, tid)] = session
+            except Exception as e:
+                logger.warning("Skipping invalid task state entry %r: %s", item, e)
+
+    def _save_tasks_state(self) -> None:
+        try:
+            self._tasks_state_path.parent.mkdir(parents=True, exist_ok=True)
+            data = [
+                {
+                    "chat_id": t.chat_id,
+                    "thread_id": t.thread_id,
+                    "title": t.title,
+                    "work_dir": t.work_dir,
+                    "status": "idle" if t.status == "running" else t.status,
+                    "last_prompt": t.last_prompt[:500],
+                    "last_reply": t.last_reply[:1000],
+                    "last_activity": t.last_activity,
+                }
+                for t in self._tasks.values()
+            ]
+            tmp = self._tasks_state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._tasks_state_path)
+        except Exception as e:
+            logger.warning("Failed to save tasks state: %s", e)
+
+    def _all_sessions(self) -> list[_ChatSession]:
+        return list(self._chats.values()) + list(self._tasks.values())
+
+    def _get_chat(self, chat_id: int | None = None, thread_id: int | None = None) -> _ChatSession:
         cid = chat_id if chat_id else self.config.chat_id
+        tid = normalize_thread_id(thread_id)
+        if tid is not None:
+            key = (cid, tid)
+            if key not in self._tasks:
+                self._tasks[key] = _ChatSession(
+                    cid, self.config, thread_id=tid, title=f"Task {tid}"
+                )
+                self._save_tasks_state()
+            return self._tasks[key]
         if cid not in self._chats:
             self._chats[cid] = _ChatSession(cid, self.config)
         return self._chats[cid]
+
+    def _find_task(self, thread_id: int, chat_id: int | None = None) -> _ChatSession | None:
+        tid = normalize_thread_id(thread_id)
+        if tid is None:
+            return None
+        if chat_id is not None:
+            return self._tasks.get((int(chat_id), tid))
+        for (_, t_id), task in self._tasks.items():
+            if t_id == tid:
+                return task
+        return None
 
     @property
     def _primary_chat(self) -> _ChatSession:
@@ -352,11 +495,17 @@ class ClaudeTelegramBot:
     def _chat_for_update(self, update: Update) -> _ChatSession | None:
         if not self._is_authorized(update):
             return None
-        return self._get_chat(update.effective_chat.id)
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        thread_id = None
+        if msg is not None:
+            raw_tid = getattr(msg, "message_thread_id", None)
+            if raw_tid and (getattr(msg, "is_topic_message", False) or update.effective_chat.id < 0):
+                thread_id = raw_tid
+        return self._get_chat(update.effective_chat.id, thread_id=thread_id)
 
     def _all_buffered_media(self, keep: list[str] | None = None) -> list[str]:
         items: list[str] = list(keep or [])
-        for chat in self._chats.values():
+        for chat in self._all_sessions():
             items.extend(chat.buffer_photos)
             items.extend(chat.buffer_docs)
         return items
@@ -394,7 +543,7 @@ class ClaudeTelegramBot:
             return
         chat.turn_state_written = now
         try:
-            chats = list(self._chats.values()) or [chat]
+            chats = self._all_sessions() or [chat]
             processing_chats = [c for c in chats if c.runner.is_processing]
             TURN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = TURN_STATE_PATH.with_suffix(".tmp")
@@ -667,7 +816,13 @@ class ClaudeTelegramBot:
         chat_id = query.message.chat_id if query.message else query.from_user.id
         if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
             return
-        chat = self._get_chat(chat_id)
+        msg = query.message
+        thread_id = None
+        if msg is not None:
+            raw_tid = getattr(msg, "message_thread_id", None)
+            if raw_tid and (getattr(msg, "is_topic_message", False) or chat_id < 0):
+                thread_id = raw_tid
+        chat = self._get_chat(chat_id, thread_id=thread_id)
         if query.data == "claude_cancel":
             if not chat.runner.is_processing:
                 await query.edit_message_text("Nothing running.")
@@ -1110,7 +1265,8 @@ class ClaudeTelegramBot:
                 if same >= 4:
                     status += f" · {same}× repeat"
                 try:
-                    await stream.bot.send_message(stream.chat_id, status[:300])
+                    kwargs = {"message_thread_id": stream.message_thread_id} if getattr(stream, "message_thread_id", None) else {}
+                    await stream.bot.send_message(stream.chat_id, status[:300], **kwargs)
                     logger.warning("Silence pulse #%d sent (%ds idle)", pulse_count + 1, int(idle))
                 except Exception as e:
                     logger.warning("Silence pulse send failed: %s", e)
@@ -1127,23 +1283,30 @@ class ClaudeTelegramBot:
                 elif event.type == EventType.TOOL_USE:
                     if event.tool_name in ("Agent", "Task"):
                         _inp = event.tool_input or {}
-                        await subagents.start(event.tool_id, _inp.get("description", ""), _inp.get("subagent_type", ""))
+                        desc = _inp.get("description", "")
+                        await subagents.start(event.tool_id, desc, _inp.get("subagent_type", ""))
                         last_tool_name = event.tool_name
                         tool_count += 1
+                        chat.current_activity = f"subagent: {desc[:80]}"
+                        chat.record_event("SUBAGENT", desc)
                         continue
                     last_tool_name = event.tool_name
                     tool_count += 1
                     try:
-                        inp_short = json.dumps(event.tool_input, ensure_ascii=False)[:60] if event.tool_input else ""
+                        inp_short = json.dumps(event.tool_input, ensure_ascii=False)[:120] if event.tool_input else ""
                     except Exception:
                         inp_short = ""
-                    last_tool_summary = f"{event.tool_name}({inp_short})"
+                    last_tool_summary = f"{event.tool_name}({inp_short[:60]})"
+                    chat.current_activity = f"{event.tool_name}({inp_short[:80]})"
+                    chat.record_event("TOOL", f"{event.tool_name}({inp_short})")
                     recent_sigs.append(last_tool_summary)
                     if len(recent_sigs) > 30:
                         recent_sigs.pop(0)
                     line = format_tool_call(event.tool_name, event.tool_input)
                     await stream.push_tool_call(line)
                 elif event.type == EventType.TOOL_RESULT:
+                    status_tag = "err" if event.is_error else "ok"
+                    chat.record_event("RESULT", f"{status_tag} ({len(event.text)} chars): {event.text[:100]}")
                     if event.tool_id and subagents.tracks(event.tool_id):
                         await subagents.finish(event.tool_id)
                         last_tool_name = ""
@@ -1164,6 +1327,9 @@ class ClaudeTelegramBot:
                         response_text.append(event.text)
                         full_reply = event.text
                     chat.session_cost += event.cost_usd
+                    chat.last_reply = full_reply
+                    chat.current_activity = ""
+                    chat.record_event("DONE", f"{event.duration_ms // 1000}s, {event.num_turns} turns: {full_reply[:120]}")
                     duration = event.duration_ms // 1000
                     ctx_str = f" · ctx {event.context_pct:.0f}%" if event.context_pct is not None else ""
                     model_str = f" · {event.model}" if event.model else ""
@@ -1173,8 +1339,12 @@ class ClaudeTelegramBot:
                     chat.turn_replies.append(full_reply)
                     return True
             # EOF without RESULT — process died
-            self.conversation_log.log_assistant("".join(response_text), chat_id=chat.chat_id)
-            chat.turn_replies.append("".join(response_text))
+            partial = "".join(response_text)
+            chat.last_reply = partial
+            chat.current_activity = ""
+            chat.record_event("EOF", partial[:120])
+            self.conversation_log.log_assistant(partial, chat_id=chat.chat_id)
+            chat.turn_replies.append(partial)
             return False
         finally:
             await subagents.finish_all()
@@ -1184,7 +1354,9 @@ class ClaudeTelegramBot:
             except (asyncio.CancelledError, Exception):
                 pass
 
-    def _new_stream(self, context, chat_id: int | None = None) -> TelegramStream:
+    def _new_stream(
+        self, context, chat_id: int | None = None, thread_id: int | None = None
+    ) -> TelegramStream:
         keyboard = InlineKeyboardMarkup(
             [[InlineKeyboardButton("🛑 Cancel", callback_data="claude_cancel")]]
         )
@@ -1193,6 +1365,7 @@ class ClaudeTelegramBot:
             chat_id=chat_id if chat_id is not None else self.config.chat_id,
             update_interval=self.config.update_interval,
             reply_markup=keyboard,
+            message_thread_id=thread_id,
         )
 
     async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):
@@ -1223,16 +1396,22 @@ class ClaudeTelegramBot:
         chat.turn_last_event = chat.turn_started
         self._write_turn_state(force=True, chat=chat)
 
-        # Sync from message bus: inject messages Claude hasn't seen
-        bus_context = self._get_unseen_bus_messages(chat_id=chat.chat_id)
-        if bus_context:
-            text = bus_context + "\n\n" + text
+        # Sync from message bus: inject messages Claude hasn't seen (main chats only)
+        if not chat.is_task:
+            bus_context = self._get_unseen_bus_messages(chat_id=chat.chat_id)
+            if bus_context:
+                text = bus_context + "\n\n" + text
+
+        chat.last_prompt = text
+        chat.status = "running"
+        chat.current_activity = "thinking…"
+        chat.record_event("USER", text[:160])
 
         prompt = self.media.build_prompt(text, photos, docs)
         files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
         self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
 
-        stream = self._new_stream(context, chat_id=chat.chat_id)
+        stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
         chat.stream = stream
         await stream.start()
         chat.turn_replies = []
@@ -1244,19 +1423,28 @@ class ClaudeTelegramBot:
                 await stream.finalize()
 
             # Stream any additional turns from mid-turn injections
-            await self._drain_injected_turns(context, chat, got_result)
+            got_result = await self._drain_injected_turns(context, chat, got_result)
 
         except Exception as e:
-            logger.exception("Error running Claude (chat=%s)", chat.chat_id)
+            logger.exception("Error running Claude (chat=%s, thread=%s)", chat.chat_id, chat.thread_id)
+            chat.record_event("ERROR", str(e)[:200])
             try:
                 await stream.finalize(footer=f"❌ Error: {str(e)[:200]}")
             except Exception:
+                kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
                 await context.bot.send_message(
-                    chat.chat_id, f"❌ Error: {str(e)[:4000]}"
+                    chat.chat_id, f"❌ Error: {str(e)[:4000]}", **kwargs
                 )
         finally:
             self._write_receipt(ok=got_result, chat=chat)
             chat.runner.is_processing = False
+            if chat.status != "closed":
+                chat.status = "idle"
+            chat.current_activity = ""
+            if chat.is_task:
+                self._save_tasks_state()
+                if got_result and chat.last_reply.strip():
+                    await self._notify_main_chat_task_done(context, chat)
             self._write_turn_state(force=True, chat=chat)
             chat.stream = None
             # Process messages that arrived but weren't injected
@@ -1280,9 +1468,9 @@ class ClaudeTelegramBot:
                     logger.warning("Timeout waiting for injected turn events (chat=%s)", chat.chat_id)
                     chat.pending_injections = 0
                     break
-            logger.info("Streaming pending turn from mid-turn injection (chat=%s)", chat.chat_id)
+            logger.info("Streaming pending turn from mid-turn injection (chat=%s, thread=%s)", chat.chat_id, chat.thread_id)
             chat.pending_injections = max(0, chat.pending_injections - 1)
-            stream = self._new_stream(context, chat_id=chat.chat_id)
+            stream = self._new_stream(context, chat_id=chat.chat_id, thread_id=chat.thread_id)
             chat.stream = stream
             await stream.start()
             got_result = await self._stream_turn(
@@ -1299,7 +1487,7 @@ class ClaudeTelegramBot:
         while True:
             try:
                 await asyncio.sleep(2)
-                for chat in list(self._chats.values()):
+                for chat in self._all_sessions():
                     if chat.runner.is_processing or not chat.runner.process_alive:
                         continue
                     if not chat.runner.has_pending_events():
@@ -1308,10 +1496,10 @@ class ClaudeTelegramBot:
                     chat.turn_started = time.time()
                     chat.turn_last_event = chat.turn_started
                     self._write_turn_state(force=True, chat=chat)
-                    logger.info("Orphan turn (chat=%s): streaming pending events to Telegram", chat.chat_id)
+                    logger.info("Orphan turn (chat=%s, thread=%s): streaming pending events to Telegram", chat.chat_id, chat.thread_id)
                     ctx = type("_Ctx", (), {"bot": self._app.bot})()
                     stream = _LazyStream(
-                        lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id),
+                        lambda c=chat, ctx=ctx: self._new_stream(ctx, chat_id=c.chat_id, thread_id=c.thread_id),
                         bot=self._app.bot,
                         chat_id=chat.chat_id,
                     )
@@ -1346,7 +1534,7 @@ class ClaudeTelegramBot:
 
     def _can_update_claude_now(self, idle_grace: float = 300.0) -> bool:
         now = time.time()
-        for chat in self._chats.values():
+        for chat in self._all_sessions():
             if (
                 chat.runner.is_processing
                 or chat.buffer
@@ -1376,7 +1564,7 @@ class ClaudeTelegramBot:
             )
             return "retry"
 
-        chats = sorted(self._chats.values(), key=lambda c: c.chat_id)
+        chats = sorted(self._all_sessions(), key=lambda c: (c.chat_id, c.thread_id or 0))
         async with AsyncExitStack() as stack:
             for c in chats:
                 await stack.enter_async_context(c.runner.start_lock)
@@ -1436,21 +1624,188 @@ class ClaudeTelegramBot:
                 logger.exception("claude-agent-sdk auto-updater error")
             await asyncio.sleep(next_sleep)
 
+    # --- Forum Topic Tasks (Claude Duet-style) ---
+
+    def _default_tasks_chat_id(self) -> int:
+        """Prefer a configured supergroup chat (< 0) for forum topic tasks."""
+        if self.config.chat_id < 0:
+            return self.config.chat_id
+        for cid in sorted(self.config.allowed_chat_ids):
+            if cid < 0:
+                return cid
+        return self.config.chat_id
+
+    async def _notify_main_chat_task_done(self, context, task: _ChatSession) -> None:
+        if not self._app and not getattr(context, "bot", None):
+            return
+        bot = getattr(context, "bot", None) or self._app.bot
+        snippet = (task.last_reply or "").strip().replace("\n", " ")
+        if len(snippet) > 220:
+            snippet = snippet[:217] + "…"
+        label = task.title or f"Task {task.thread_id}"
+        msg = f"✅ [{label}] {snippet}" if snippet else f"✅ [{label}] готово"
+        try:
+            await bot.send_message(
+                chat_id=task.chat_id,
+                text=msg,
+                disable_web_page_preview=True,
+                disable_notification=True,
+            )
+            self.conversation_log.log_direct(msg, chat_id=task.chat_id)
+        except Exception as e:
+            logger.warning("Failed to notify main chat about task %s: %s", task.thread_id, e)
+
+    async def create_task(
+        self,
+        title: str,
+        prompt: str = "",
+        *,
+        chat_id: int | None = None,
+        work_dir: str | None = None,
+    ) -> dict:
+        if not self._app:
+            raise RuntimeError("Bot application not initialized")
+        cid = int(chat_id) if chat_id else self._default_tasks_chat_id()
+        if cid >= 0:
+            raise ValueError(
+                f"Chat {cid} is not a supergroup with Topics. Configure a supergroup chat_id (< 0)."
+            )
+        clean_title = (title or "Task").strip()[:120]
+        topic = await self._app.bot.create_forum_topic(chat_id=cid, name=clean_title)
+        tid = int(topic.message_thread_id)
+        resolved_dir = work_dir or self.config.work_dir
+        if not os.path.isdir(resolved_dir):
+            resolved_dir = self.config.work_dir
+
+        task = _ChatSession(
+            cid,
+            self.config,
+            thread_id=tid,
+            title=clean_title,
+            work_dir=resolved_dir,
+        )
+        self._tasks[(cid, tid)] = task
+        self._save_tasks_state()
+
+        if prompt and prompt.strip():
+            ctx = type("_Ctx", (), {"bot": self._app.bot})()
+            await self._app.bot.send_message(
+                chat_id=cid,
+                message_thread_id=tid,
+                text=f"📌 Задача: {prompt.strip()[:3500]}",
+                disable_web_page_preview=True,
+            )
+            task.buffer.append(prompt.strip())
+            await self._schedule_debounce(ctx, task)
+
+        return task.to_status_dict(include_events=True)
+
+    async def send_to_task(
+        self,
+        thread_id: int,
+        message: str,
+        *,
+        chat_id: int | None = None,
+    ) -> dict:
+        if not self._app:
+            raise RuntimeError("Bot application not initialized")
+        task = self._find_task(thread_id, chat_id=chat_id)
+        if task is None:
+            raise KeyError(f"Task {thread_id} not found")
+        if task.status == "closed":
+            raise RuntimeError(f"Task {thread_id} is closed")
+        text = (message or "").strip()
+        if not text:
+            raise ValueError("message is empty")
+        ctx = type("_Ctx", (), {"bot": self._app.bot})()
+        task.record_event("MAIN→TASK", text[:160])
+        await self._app.bot.send_message(
+            chat_id=task.chat_id,
+            message_thread_id=task.thread_id,
+            text=f"📨 От главного чата: {text[:3500]}",
+            disable_web_page_preview=True,
+        )
+        task.buffer.append(text)
+        await self._schedule_debounce(ctx, task)
+        return task.to_status_dict(include_events=True)
+
+    async def close_task(self, thread_id: int, *, chat_id: int | None = None) -> dict:
+        task = self._find_task(thread_id, chat_id=chat_id)
+        if task is None:
+            raise KeyError(f"Task {thread_id} not found")
+        if task.runner.is_processing:
+            await task.runner.cancel()
+        else:
+            await task.runner.stop()
+        task.status = "closed"
+        task.current_activity = ""
+        task.record_event("CLOSED", "by main chat")
+        self._save_tasks_state()
+        if self._app and task.thread_id:
+            try:
+                await self._app.bot.close_forum_topic(
+                    chat_id=task.chat_id,
+                    message_thread_id=task.thread_id,
+                )
+            except Exception as e:
+                logger.warning("close_forum_topic failed for %s: %s", task.thread_id, e)
+        return task.to_status_dict(include_events=True)
+
+    def list_tasks_data(self, include_closed: bool = False) -> list[dict]:
+        tasks = sorted(
+            self._tasks.values(),
+            key=lambda t: t.last_activity,
+            reverse=True,
+        )
+        return [
+            t.to_status_dict(include_events=False)
+            for t in tasks
+            if include_closed or t.status != "closed"
+        ]
+
+    async def cmd_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+        tasks = self.list_tasks_data(include_closed=False)
+        if not tasks:
+            await update.message.reply_text("Нет активных задач (топиков).")
+            return
+        lines = ["📋 Активные задачи:"]
+        for t in tasks:
+            icon = "🟢" if t["is_processing"] else "⚪"
+            act = f" — {t['current_activity'][:60]}" if t["current_activity"] else ""
+            lines.append(f"{icon} [{t['thread_id']}] {t['title']}{act}")
+        await update.message.reply_text("\n".join(lines))
+
     # --- Trigger server ---
 
+    async def _send_http_json(self, writer: asyncio.StreamWriter, status: str, payload: dict | list) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n\r\n".encode("ascii")
+            + raw
+        )
+        await writer.drain()
+        writer.close()
+
     async def _start_trigger_server(self, port: int):
-        """Start localhost HTTP server for external triggers (cron, scripts)."""
+        """Start localhost HTTP server for external triggers and Task management API."""
 
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             data = await reader.read(65536)
-            # Support both raw body and HTTP POST
+            method = "POST"
+            path = "/"
+            # Support both raw body and HTTP POST/GET
             if b"\r\n\r\n" in data:
                 head, body = data.split(b"\r\n\r\n", 1)
-                # urllib sends headers and body as separate writes; a single
-                # read() then sees an empty body and the trigger is dropped as
-                # 400 (2026-10-30: the daily coach prompt was lost this way).
+                head_lines = head.split(b"\r\n")
+                if head_lines:
+                    parts = head_lines[0].decode(errors="replace").split()
+                    if len(parts) >= 2:
+                        method, path = parts[0].upper(), parts[1].split("?", 1)[0]
                 length = 0
-                for line in head.split(b"\r\n")[1:]:
+                for line in head_lines[1:]:
                     name, _, value = line.partition(b":")
                     if name.strip().lower() == b"content-length":
                         length = int(value.strip() or 0)
@@ -1463,6 +1818,59 @@ class ClaudeTelegramBot:
                         body += getattr(e, "partial", b"")
             else:
                 body = data
+
+            # Task API endpoints (used by claude-tg-mcp)
+            if path == "/tasks" or path.startswith("/tasks/"):
+                try:
+                    raw_body = body.decode(errors="replace").strip()
+                    payload = json.loads(raw_body) if raw_body else {}
+                    if method == "GET" and path == "/tasks":
+                        await self._send_http_json(writer, "200 OK", {"tasks": self.list_tasks_data(include_closed=False)})
+                        return
+                    if method == "POST" and path == "/tasks":
+                        task = await self.create_task(
+                            title=str(payload.get("title") or "Task"),
+                            prompt=str(payload.get("prompt") or ""),
+                            chat_id=payload.get("chat_id"),
+                            work_dir=payload.get("work_dir"),
+                        )
+                        await self._send_http_json(writer, "200 OK", task)
+                        return
+                    segs = [s for s in path.strip("/").split("/") if s]
+                    if len(segs) >= 2 and segs[0] == "tasks" and segs[1].isdigit():
+                        tid = int(segs[1])
+                        if method == "GET" and len(segs) == 2:
+                            task = self._find_task(tid)
+                            if task is None:
+                                await self._send_http_json(writer, "404 Not Found", {"error": f"Task {tid} not found"})
+                                return
+                            await self._send_http_json(writer, "200 OK", task.to_status_dict(include_events=True))
+                            return
+                        if method == "POST" and len(segs) == 3 and segs[2] == "message":
+                            task = await self.send_to_task(
+                                tid,
+                                str(payload.get("message") or ""),
+                                chat_id=payload.get("chat_id"),
+                            )
+                            await self._send_http_json(writer, "200 OK", task)
+                            return
+                        if method == "POST" and len(segs) == 3 and segs[2] == "close":
+                            task = await self.close_task(tid, chat_id=payload.get("chat_id"))
+                            await self._send_http_json(writer, "200 OK", task)
+                            return
+                    await self._send_http_json(writer, "404 Not Found", {"error": f"Unknown endpoint {method} {path}"})
+                    return
+                except KeyError as e:
+                    await self._send_http_json(writer, "404 Not Found", {"error": str(e)})
+                    return
+                except ValueError as e:
+                    await self._send_http_json(writer, "400 Bad Request", {"error": str(e)})
+                    return
+                except Exception as e:
+                    logger.exception("Task API error (%s %s)", method, path)
+                    await self._send_http_json(writer, "500 Internal Server Error", {"error": str(e)})
+                    return
+
             prompt = body.decode(errors="replace").strip()
 
             if prompt:
@@ -1528,6 +1936,7 @@ class ClaudeTelegramBot:
                 ("cost", "Стоимость сессии"),
                 ("model", "Сменить модель"),
                 ("restart", "Перезапуск"),
+                ("tasks", "Активные задачи (топики)"),
                 ("review", "Ревью контента"),
                 ("sa", "Субагент по вопросу (параллельно)"),
             ]
@@ -1555,6 +1964,7 @@ class ClaudeTelegramBot:
         app.add_handler(CommandHandler("model", self.cmd_model))
         app.add_handler(CommandHandler("effort", self.cmd_effort))
         app.add_handler(CommandHandler("restart", self.cmd_restart))
+        app.add_handler(CommandHandler("tasks", self.cmd_tasks))
         app.add_handler(CommandHandler("sa", self.cmd_sa))
 
         # Custom commands (auto-discovered from {work_dir}/commands/)

@@ -89,9 +89,21 @@ class TelegramStream:
     # the model output → separate messages everywhere, not literal text in chat.
     SPLIT_MARKER = "===MSG==="
 
-    def __init__(self, bot, chat_id: int, update_interval: float = 2.0, reply_markup: InlineKeyboardMarkup | None = None):
+    def __init__(
+        self,
+        bot,
+        chat_id: int,
+        update_interval: float = 2.0,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        message_thread_id: int | None = None,
+    ):
         self.bot = bot
         self.chat_id = chat_id
+        self.message_thread_id = (
+            int(message_thread_id)
+            if message_thread_id and int(message_thread_id) != 1
+            else None
+        )
         self.update_interval = update_interval
         self.reply_markup = reply_markup
         self.chain = MessageChain()
@@ -100,14 +112,19 @@ class TelegramStream:
         self._last_update: float = 0.0
         self._lock = asyncio.Lock()
         self._dirty = False
-        # Draft mode state
-        self.draft_mode = DRAFT_ENABLED
+        # Draft mode state (disabled in groups/supergroups where drafts may not be supported)
+        self.draft_mode = DRAFT_ENABLED and (chat_id >= 0)
         self.draft_id: int | None = None
         self._draft_ids: set[int] = set()
         self._draft_text = ""
         self._draft_sent_at = 0.0
         self._keepalive_task: asyncio.Task | None = None
         self._closed = False
+
+    def _thread_kwargs(self) -> dict:
+        if self.message_thread_id:
+            return {"message_thread_id": self.message_thread_id}
+        return {}
 
     async def start(self) -> Message | None:
         if self.draft_mode:
@@ -116,7 +133,12 @@ class TelegramStream:
                 self._keepalive_task = asyncio.create_task(self._keepalive())
                 return None
             self.draft_mode = False
-        self._current_msg = await self.bot.send_message(chat_id=self.chat_id, text="⏳ Thinking...", reply_markup=self.reply_markup)
+        self._current_msg = await self.bot.send_message(
+            chat_id=self.chat_id,
+            text="⏳ Thinking...",
+            reply_markup=self.reply_markup,
+            **self._thread_kwargs(),
+        )
         self._first_msg = self._current_msg
         return self._current_msg
 
@@ -153,7 +175,12 @@ class TelegramStream:
         logger.warning("Drafts rejected — falling back to message edits")
         self.draft_mode = False
         self._stop_keepalive()
-        self._current_msg = await self.bot.send_message(chat_id=self.chat_id, text="⏳ ...", reply_markup=self.reply_markup)
+        self._current_msg = await self.bot.send_message(
+            chat_id=self.chat_id,
+            text="⏳ ...",
+            reply_markup=self.reply_markup,
+            **self._thread_kwargs(),
+        )
         self._first_msg = self._current_msg
         display = self.chain.render()
         if display.strip():
@@ -184,19 +211,33 @@ class TelegramStream:
         """Persist a finished chunk: rich → HTML → plain text."""
         if RICH_ENABLED:
             try:
-                await self.bot.do_api_request("sendRichMessage", api_kwargs={
-                    "chat_id": self.chat_id, "rich_message": {"markdown": text}})
+                api_kwargs = {
+                    "chat_id": self.chat_id,
+                    "rich_message": {"markdown": text},
+                    **self._thread_kwargs(),
+                }
+                await self.bot.do_api_request("sendRichMessage", api_kwargs=api_kwargs)
                 return
             except Exception as e:
                 logger.warning(f"Rich send failed, falling back to HTML: {e} (text length: {len(text)})")
         try:
-            await self.bot.send_message(chat_id=self.chat_id, text=md_to_html(text),
-                                        parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            await self.bot.send_message(
+                chat_id=self.chat_id,
+                text=md_to_html(text),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                **self._thread_kwargs(),
+            )
             return
         except Exception as e:
             logger.warning(f"HTML send failed: {e}")
         try:
-            await self.bot.send_message(chat_id=self.chat_id, text=text[:4096], disable_web_page_preview=True)
+            await self.bot.send_message(
+                chat_id=self.chat_id,
+                text=text[:4096],
+                disable_web_page_preview=True,
+                **self._thread_kwargs(),
+            )
         except Exception as e:
             logger.error(f"All send methods failed: {e}")
 
@@ -251,6 +292,7 @@ class TelegramStream:
                 self._current_msg = await self.bot.send_message(
                     chat_id=self.chat_id, text="⏳ ...", reply_markup=self.reply_markup,
                     reply_to_message_id=self._first_msg.message_id,
+                    **self._thread_kwargs(),
                 )
             display = self.chain.render()
             if display.strip():
@@ -291,6 +333,7 @@ class TelegramStream:
                 chat_id=self.chat_id,
                 text="⏳ ...",
                 reply_markup=self.reply_markup,
+                **self._thread_kwargs(),
             )
             self._first_msg = self._current_msg
 
@@ -380,6 +423,7 @@ class TelegramStream:
         try:
             self._current_msg = await self.bot.send_message(
                 chat_id=self.chat_id, text=text[:4096], reply_markup=reply_markup,
+                **self._thread_kwargs(),
             )
             logger.info("Fell back to sending new message")
         except Exception as e:
