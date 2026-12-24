@@ -1239,28 +1239,7 @@ class ClaudeTelegramBot:
                 await stream.finalize()
 
             # Stream any additional turns from mid-turn injections
-            while got_result and (chat.pending_injections > 0 or chat.runner.has_pending_events()):
-                # Wait for events to arrive from injected turn
-                if not chat.runner.has_pending_events():
-                    logger.info("Waiting for injected turn events...")
-                    for _ in range(100):  # up to 10 seconds
-                        await asyncio.sleep(0.1)
-                        if chat.runner.has_pending_events():
-                            break
-                    else:
-                        logger.warning("Timeout waiting for injected turn events")
-                        chat.pending_injections = 0
-                        break
-                logger.info("Streaming pending turn from mid-turn injection")
-                chat.pending_injections = max(0, chat.pending_injections - 1)
-                stream = self._new_stream(context, chat_id=chat.chat_id)
-                chat.stream = stream
-                await stream.start()
-                got_result = await self._stream_turn(
-                    chat.runner.read_pending_turn(), stream, chat=chat
-                )
-                if not got_result:
-                    await stream.finalize()
+            await self._drain_injected_turns(context, chat, got_result)
 
         except Exception as e:
             logger.exception("Error running Claude (chat=%s)", chat.chat_id)
@@ -1280,6 +1259,33 @@ class ClaudeTelegramBot:
                 ctx = chat.pending_context or context
                 chat.pending_context = None
                 await self._schedule_debounce(ctx, chat)
+
+    async def _drain_injected_turns(
+        self, context, chat: _ChatSession, got_result: bool
+    ) -> bool:
+        """Stream any follow-up turns queued via mid-turn stdin injection."""
+        while got_result and (chat.pending_injections > 0 or chat.runner.has_pending_events()):
+            if not chat.runner.has_pending_events():
+                logger.info("Waiting for injected turn events (chat=%s)...", chat.chat_id)
+                for _ in range(100):  # up to 10 seconds
+                    await asyncio.sleep(0.1)
+                    if chat.runner.has_pending_events():
+                        break
+                else:
+                    logger.warning("Timeout waiting for injected turn events (chat=%s)", chat.chat_id)
+                    chat.pending_injections = 0
+                    break
+            logger.info("Streaming pending turn from mid-turn injection (chat=%s)", chat.chat_id)
+            chat.pending_injections = max(0, chat.pending_injections - 1)
+            stream = self._new_stream(context, chat_id=chat.chat_id)
+            chat.stream = stream
+            await stream.start()
+            got_result = await self._stream_turn(
+                chat.runner.read_pending_turn(), stream, chat=chat
+            )
+            if not got_result:
+                await stream.finalize()
+        return got_result
 
     # --- Orphan turns (ходы, начатые самим Claude) ---
 
@@ -1305,12 +1311,15 @@ class ClaudeTelegramBot:
                         chat_id=chat.chat_id,
                     )
                     chat.stream = stream
+                    got_result = False
                     try:
                         got_result = await self._stream_turn(
                             chat.runner.read_pending_turn(), stream, chat=chat
                         )
                         if not got_result:
                             await stream.finalize()
+                        # Drain any user messages injected while the orphan turn ran
+                        await self._drain_injected_turns(ctx, chat, got_result)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -1319,6 +1328,10 @@ class ClaudeTelegramBot:
                         chat.runner.is_processing = False
                         self._write_turn_state(force=True, chat=chat)
                         chat.stream = None
+                        if chat.buffer or chat.buffer_photos or chat.buffer_docs:
+                            next_ctx = chat.pending_context or ctx
+                            chat.pending_context = None
+                            await self._schedule_debounce(next_ctx, chat)
             except asyncio.CancelledError:
                 raise
             except Exception:
