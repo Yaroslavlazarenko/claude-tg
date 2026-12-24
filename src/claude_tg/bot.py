@@ -42,6 +42,7 @@ from .conversation_log import ConversationLog
 from .review import ReviewHandler
 from .updater import apply_update, check_for_update
 from .mcp_sync import reap_stale_or_idle_sessions
+from .bg_status import BgStatusIndicator, is_active_headless_task
 
 def _resolve_turn_state_path(work_dir: str) -> Path:
     """Resolve turn-state JSON path: env override, writable /run/claude-tg, else {work_dir}/data/turn.json."""
@@ -479,6 +480,7 @@ class ClaudeTelegramBot:
         self._orphan_watcher: asyncio.Task | None = None
         self._claude_updater_task: asyncio.Task | None = None
         self._stale_session_watcher: asyncio.Task | None = None
+        self._bg_status_watcher: asyncio.Task | None = None
         self._restart_resume_task: asyncio.Task | None = None
         self._shutting_down: bool = False
         self._bot_username: str = ""
@@ -513,6 +515,21 @@ class ClaudeTelegramBot:
         self._asking_queue_dir = Path(config.work_dir) / "data" / "asking_queue"
         self._asking_queue_dir.mkdir(parents=True, exist_ok=True)
         self._turn_state_path = _resolve_turn_state_path(config.work_dir)
+        self._bg_status = BgStatusIndicator(
+            chat_id=config.chat_id,
+            get_tasks=lambda: list(self._tasks.values()),
+            is_main_busy=self._main_chat_is_processing,
+            state_path=Path(config.work_dir) / "data" / "bg_status.json",
+        )
+
+    def _main_chat_is_processing(self) -> bool:
+        main = self._chats.get(self.config.chat_id)
+        return bool(main and main.runner.is_processing)
+
+    def _notify_bg_status(self, chat: _ChatSession | None = None) -> None:
+        if chat is not None and (not chat.is_task or chat.has_topic):
+            return
+        self._bg_status.notify()
 
     def _load_ui_prefs(self) -> dict[str, dict]:
         if not self._ui_prefs_path.is_file():
@@ -1356,6 +1373,7 @@ class ClaudeTelegramBot:
         await self._save_and_mark_restarting_sessions(
             bot=getattr(context, "bot", None), edit_messages=True
         )
+        await self._bg_status.cleanup_message(bot=getattr(context, "bot", None), timeout=2.0)
         for c in list(self._all_sessions()):
             c.reset_deferred_done()
             if c.runner.is_processing:
@@ -1464,6 +1482,43 @@ class ClaudeTelegramBot:
             if chat.stream:
                 await chat.stream.finalize(cancelled=True)
                 chat.stream = None
+
+    async def handle_stop_bg_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle inline stop buttons on the headless background-task status message."""
+        query = update.callback_query
+        if query is None:
+            return
+        chat_id = query.message.chat_id if query.message else query.from_user.id
+        if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
+            await query.answer()
+            return
+        data = query.data or ""
+        parts = data.split(":", 1)
+        if len(parts) != 2 or parts[0] != "stop_bg":
+            await query.answer()
+            return
+        try:
+            tid = int(parts[1])
+        except ValueError:
+            await query.answer("Некорректный ID задачи")
+            return
+        task = self._find_task(tid)
+        if task is None or not task.is_task or task.has_topic or not is_active_headless_task(task):
+            await query.answer("Задача уже остановлена")
+            self._notify_bg_status()
+            return
+        label = (task.title or f"Task {tid}").strip()[:30]
+        await query.answer(f"⏹ Останавливаю: {label}")
+        try:
+            await self.close_task(tid, chat_id=task.chat_id)
+        except KeyError:
+            pass
+        except Exception as e:
+            logger.warning("Failed to stop background task %s from button: %s", tid, e)
+        self._notify_bg_status()
+        tg_bot = getattr(context, "bot", None) or (self._app.bot if self._app else None)
+        if tg_bot is not None:
+            await self._bg_status.tick(tg_bot)
 
     async def handle_tools_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline buttons for toggling or choosing tool output mode."""
@@ -2142,6 +2197,7 @@ class ClaudeTelegramBot:
             chat.status_note = ""
             chat.current_activity = "thinking…"
             chat.record_event("USER", text[:160])
+            self._notify_bg_status(chat)
             if chat.is_task:
                 await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
 
@@ -2273,6 +2329,7 @@ class ClaudeTelegramBot:
         self._write_turn_state(force=True, chat=chat)
         await self._sync_topic_title(chat, bot=bot)
         self._save_tasks_state()
+        self._notify_bg_status(chat)
         if should_notify_done:
             await self._notify_main_chat_task_done(context, chat)
 
@@ -2299,6 +2356,7 @@ class ClaudeTelegramBot:
         self._write_turn_state(force=True, chat=chat)
         await self._sync_topic_title(chat, bot=bot)
         self._save_tasks_state()
+        self._notify_bg_status(chat)
         if chat.last_reply.strip():
             await self._notify_main_chat_task_done(ctx, chat)
 
@@ -2319,6 +2377,7 @@ class ClaudeTelegramBot:
             self._write_turn_state(force=True, chat=chat)
             await self._sync_topic_title(chat, bot=bot)
             self._save_tasks_state()
+            self._notify_bg_status(chat)
 
     async def _drain_injected_turns(
         self, context, chat: _ChatSession, got_result: bool
@@ -2374,6 +2433,7 @@ class ClaudeTelegramBot:
                     chat.turn_started = time.time()
                     chat.turn_last_event = chat.turn_started
                     self._write_turn_state(force=True, chat=chat)
+                    self._notify_bg_status(chat)
                     logger.info("Orphan turn (chat=%s, thread=%s): streaming pending events to Telegram", chat.chat_id, chat.thread_id)
                     ctx = type("_Ctx", (), {"bot": self._app.bot})()
                     if chat.is_task and not chat.has_topic:
@@ -2821,6 +2881,7 @@ class ClaudeTelegramBot:
             task.reset_deferred_done()
         task.record_event("STATUS", f"{norm}: {task.status_note[:160]}" if task.status_note else norm)
         self._save_tasks_state()
+        self._notify_bg_status(task)
         await self._sync_topic_title(task, bot=bot)
         if notify_main and norm in ("needs_input", "done") and (norm != prev or (summary or "").strip()):
             payload = (summary or "").strip() or task.status_note or (task.last_reply if norm == "done" else "")
@@ -3022,6 +3083,7 @@ class ClaudeTelegramBot:
             task.record_event("CLOSED", event_detail)
         if save:
             self._save_tasks_state()
+        self._notify_bg_status(task)
 
     def _build_closed_task_response(
         self,
@@ -3422,14 +3484,29 @@ class ClaudeTelegramBot:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = asyncio.create_task(self._watch_orphan_turns())
             self._stale_session_watcher = asyncio.create_task(self._watch_stale_sessions())
+            await self._bg_status.cleanup_stale(app.bot)
+            self._bg_status_watcher = asyncio.create_task(
+                self._bg_status.run(lambda: self._app.bot if self._app else None)
+            )
             if self.config.claude_update_interval > 0:
                 self._claude_updater_task = asyncio.create_task(self._watch_claude_updates())
 
+        async def _cancel_bg_status_watcher():
+            if self._bg_status_watcher and not self._bg_status_watcher.done():
+                self._bg_status_watcher.cancel()
+                try:
+                    await self._bg_status_watcher
+                except asyncio.CancelledError:
+                    pass
+
         async def _post_stop(app: Application):
             await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=True)
+            await _cancel_bg_status_watcher()
+            await self._bg_status.cleanup_message(bot=app.bot, timeout=3.0)
 
         async def _post_shutdown(app: Application):
             await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=False)
+            await _cancel_bg_status_watcher()
             if self._stale_session_watcher and not self._stale_session_watcher.done():
                 self._stale_session_watcher.cancel()
                 try:
@@ -3480,6 +3557,9 @@ class ClaudeTelegramBot:
         )
         app.add_handler(
             CallbackQueryHandler(self.handle_cancel_callback, pattern=r"^claude_cancel(:\d+)?$")
+        )
+        app.add_handler(
+            CallbackQueryHandler(self.handle_stop_bg_callback, pattern=r"^stop_bg:\d+$")
         )
         app.add_handler(
             CallbackQueryHandler(self.handle_tools_callback, pattern=r"^tools:")

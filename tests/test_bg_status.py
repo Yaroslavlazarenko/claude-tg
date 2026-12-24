@@ -1,0 +1,489 @@
+"""Tests for live background-task status indicator and typing heartbeat."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+
+from claude_tg.bg_status import (
+    BgStatusIndicator,
+    build_status_message,
+    format_elapsed,
+    is_active_headless_task,
+)
+from claude_tg.bot import ClaudeTelegramBot
+from claude_tg.config import Config
+
+
+class _Clock:
+    def __init__(self, wall: float = 1_700_000_000.0, mono: float = 100.0):
+        self.wall = wall
+        self.mono = mono
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+
+def _make_fake_task(
+    tid: int = 900_000_001,
+    *,
+    chat_id: int = 12345,
+    title: str = "Мова+: commit + migrations",
+    has_topic: bool = False,
+    is_task: bool = True,
+    status: str = "working",
+    status_note: str = "",
+    current_activity: str = "pytest",
+    is_processing: bool = True,
+    deferred_task_done: bool = False,
+    last_result_bg_tasks: int = 0,
+    bg_task_ids: frozenset[str] = frozenset(),
+    turn_started: float = 1_700_000_000.0,
+    last_activity: float = 1_700_000_000.0,
+):
+    runner = SimpleNamespace(
+        is_processing=is_processing,
+        has_active_background_tasks=lambda: bool(bg_task_ids),
+        active_background_task_ids=lambda: bg_task_ids,
+    )
+    return SimpleNamespace(
+        chat_id=chat_id,
+        thread_id=tid if is_task else None,
+        is_task=is_task,
+        has_topic=has_topic,
+        title=title,
+        status=status,
+        status_note=status_note,
+        current_activity=current_activity,
+        deferred_task_done=deferred_task_done,
+        last_result_bg_tasks=last_result_bg_tasks,
+        turn_started=turn_started,
+        last_activity=last_activity,
+        runner=runner,
+    )
+
+
+def _make_fake_bot(next_msg_id: int = 101):
+    counter = {"id": next_msg_id}
+
+    async def _send_message(**kwargs):
+        mid = counter["id"]
+        counter["id"] += 1
+        return SimpleNamespace(message_id=mid, **kwargs)
+
+    return SimpleNamespace(
+        send_message=AsyncMock(side_effect=_send_message),
+        edit_message_text=AsyncMock(),
+        delete_message=AsyncMock(),
+        send_chat_action=AsyncMock(),
+    )
+
+
+def _make_bot(tmp_path, *, chat_id: int = 964804554, allowed: str = ""):
+    env = {
+        "TELEGRAM_BOT_TOKEN": "123:abc",
+        "TELEGRAM_CHAT_ID": str(chat_id),
+        "TELEGRAM_ALLOWED_CHAT_IDS": allowed,
+        "CLAUDE_WORK_DIR": str(tmp_path),
+    }
+    with patch.dict(os.environ, env, clear=False):
+        cfg = Config()
+    bot = ClaudeTelegramBot(cfg)
+    bot._app = SimpleNamespace(bot=_make_fake_bot())
+    return bot
+
+
+class TestFormatting:
+    def test_format_elapsed(self):
+        assert format_elapsed(0) == "0s"
+        assert format_elapsed(15.9) == "15s"
+        assert format_elapsed(60) == "1m"
+        assert format_elapsed(130) == "2m 10s"
+        assert format_elapsed(3600) == "1h"
+        assert format_elapsed(3905) == "1h 5m"
+
+    def test_build_status_message_single_and_multiple(self):
+        now = 1_700_000_130.0
+        t1 = _make_fake_task(
+            900_000_001,
+            title="Мова+: commit + migrations",
+            current_activity="pytest",
+            turn_started=now - 130,
+        )
+        text, markup, _ = build_status_message([t1], now=now)
+        assert text == "⚙️ В фоне: 1\n• Мова+: commit + migrations — pytest (2m 10s)"
+        assert len(markup.inline_keyboard) == 1
+        assert markup.inline_keyboard[0][0].text == "⏹ Стоп"
+        assert markup.inline_keyboard[0][0].callback_data == "stop_bg:900000001"
+
+        t2 = _make_fake_task(
+            900_000_002,
+            title="claude-tg: индикатор фона",
+            current_activity="Edit bot.py",
+            turn_started=now - 15,
+        )
+        text2, markup2, _ = build_status_message([t1, t2], now=now)
+        assert "⚙️ В фоне: 2" in text2
+        assert "• Мова+: commit + migrations — pytest (2m 10s)" in text2
+        assert "• claude-tg: индикатор фона — Edit bot.py (15s)" in text2
+        assert len(markup2.inline_keyboard) == 1
+        assert len(markup2.inline_keyboard[0]) == 2
+        assert markup2.inline_keyboard[0][0].callback_data == "stop_bg:900000001"
+        assert markup2.inline_keyboard[0][1].callback_data == "stop_bg:900000002"
+
+    def test_build_status_message_deferred_subagents_and_truncation(self):
+        now = 1_700_000_060.0
+        t_bg = _make_fake_task(
+            900_000_001,
+            title="Subagent task",
+            is_processing=False,
+            deferred_task_done=True,
+            bg_task_ids=frozenset({"bg1", "bg2"}),
+            turn_started=now - 45,
+        )
+        text, _, _ = build_status_message([t_bg], now=now)
+        assert "ждёт субагентов (2)" in text
+        assert "(45s)" in text
+
+        many = [
+            _make_fake_task(
+                900_000_000 + i,
+                title=f"Very long task title number {i} " + "x" * 40,
+                current_activity="Running step " + "y" * 60,
+                turn_started=now - i,
+            )
+            for i in range(1, 80)
+        ]
+        long_text, long_markup, _ = build_status_message(many, now=now)
+        assert len(long_text) <= 4000
+        assert "… и ещё " in long_text
+        total_buttons = sum(len(row) for row in long_markup.inline_keyboard)
+        assert total_buttons <= 6
+
+    def test_is_active_headless_task_filters(self):
+        assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=True)) is True
+        assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=False, deferred_task_done=True)) is True
+        assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=False, bg_task_ids=frozenset({"a"}))) is True
+        assert is_active_headless_task(_make_fake_task(has_topic=True, is_processing=True)) is False
+        assert is_active_headless_task(_make_fake_task(is_task=False, is_processing=True)) is False
+        assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=False, status="idle")) is False
+        assert is_active_headless_task(_make_fake_task(has_topic=False, is_processing=True, status="closed")) is False
+
+
+class TestBgStatusIndicator:
+    @pytest.mark.asyncio
+    async def test_create_no_duplicate_throttled_edit_and_autodelete(self, tmp_path):
+        clock = _Clock()
+        tasks: list = []
+        state_path = tmp_path / "bg_status.json"
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            state_path=state_path,
+            edit_interval=6.0,
+            typing_interval=4.5,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        bot = _make_fake_bot(next_msg_id=501)
+
+        # Idle: nothing sent
+        await indicator.tick(bot)
+        bot.send_message.assert_not_awaited()
+        bot.send_chat_action.assert_not_awaited()
+
+        # Non-headless topic task: ignored
+        tasks.append(_make_fake_task(77, has_topic=True, is_processing=True, turn_started=clock.wall))
+        await indicator.tick(bot)
+        bot.send_message.assert_not_awaited()
+        bot.send_chat_action.assert_not_awaited()
+
+        # Add headless task -> silent status message created & persisted
+        t1 = _make_fake_task(900_000_001, title="Task A", current_activity="Read", turn_started=clock.wall)
+        tasks.append(t1)
+        await indicator.tick(bot)
+        bot.send_message.assert_awaited_once()
+        kwargs = bot.send_message.await_args.kwargs
+        assert kwargs["chat_id"] == 12345
+        assert kwargs["disable_notification"] is True
+        assert "⚙️ В фоне: 1" in kwargs["text"]
+        assert "Task A" in kwargs["text"]
+        assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "stop_bg:900000001"
+        assert indicator.message_id == 501
+        assert json.loads(state_path.read_text(encoding="utf-8")) == {"chat_id": 12345, "message_id": 501}
+
+        # Immediate repeat tick -> no duplicate send, no edit
+        await indicator.tick(bot)
+        bot.send_message.assert_awaited_once()
+        bot.edit_message_text.assert_not_awaited()
+
+        # Activity changes within edit_interval -> throttled (no edit yet)
+        clock.advance(2.0)
+        t1.current_activity = "Edit bot.py"
+        await indicator.tick(bot)
+        bot.edit_message_text.assert_not_awaited()
+
+        # Past edit_interval -> single edit with updated activity & elapsed
+        clock.advance(5.0)
+        await indicator.tick(bot)
+        bot.edit_message_text.assert_awaited_once()
+        ek = bot.edit_message_text.await_args.kwargs
+        assert ek["chat_id"] == 12345
+        assert ek["message_id"] == 501
+        assert "Edit bot.py" in ek["text"]
+        assert "(7s)" in ek["text"]
+
+        # Same content again even after edit_interval -> no edit (freeze clock wall)
+        clock.mono += 10.0
+        await indicator.tick(bot)
+        bot.edit_message_text.assert_awaited_once()
+
+        # Task finishes -> auto-deleted immediately and state file removed
+        t1.runner.is_processing = False
+        t1.status = "done"
+        await indicator.tick(bot)
+        bot.delete_message.assert_awaited_once_with(chat_id=12345, message_id=501)
+        assert indicator.message_id is None
+        assert not state_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_typing_heartbeat_respects_interval_main_busy_and_idle(self, tmp_path):
+        clock = _Clock()
+        main_busy = {"val": False}
+        t1 = _make_fake_task(900_000_001, turn_started=clock.wall)
+        tasks = [t1]
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: tasks,
+            is_main_busy=lambda: main_busy["val"],
+            state_path=tmp_path / "bg_status.json",
+            typing_interval=4.5,
+            edit_interval=10.0,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        bot = _make_fake_bot()
+
+        await indicator.tick(bot)
+        assert bot.send_chat_action.await_count == 1
+        assert bot.send_chat_action.await_args.kwargs == {"chat_id": 12345, "action": "typing"}
+
+        # Before 4.5s -> skipped
+        clock.advance(2.0)
+        await indicator.tick(bot)
+        assert bot.send_chat_action.await_count == 1
+
+        # Main chat busy -> skipped even past interval
+        clock.advance(3.0)
+        main_busy["val"] = True
+        await indicator.tick(bot)
+        assert bot.send_chat_action.await_count == 1
+
+        # Main chat idle again -> fires
+        main_busy["val"] = False
+        await indicator.tick(bot)
+        assert bot.send_chat_action.await_count == 2
+
+        # Task stops -> typing stops immediately
+        tasks.clear()
+        clock.advance(10.0)
+        await indicator.tick(bot)
+        assert bot.send_chat_action.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_transient_errors_and_recreate_on_deleted_message(self, tmp_path):
+        clock = _Clock()
+        t1 = _make_fake_task(900_000_001, current_activity="step 1", turn_started=clock.wall)
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: [t1],
+            state_path=tmp_path / "bg_status.json",
+            edit_interval=5.0,
+            typing_interval=4.0,
+            time_fn=clock.time,
+            monotonic_fn=clock.monotonic,
+        )
+        bot = _make_fake_bot(next_msg_id=600)
+
+        # Transient typing TimedOut and send TimedOut do not crash
+        bot.send_chat_action.side_effect = TimedOut("typing timeout")
+        bot.send_message.side_effect = TimedOut("send timeout")
+        await indicator.tick(bot)
+        assert indicator.message_id is None
+
+        # Retry succeeds
+        bot.send_chat_action.side_effect = None
+        bot.send_message.side_effect = None
+        bot.send_message.return_value = SimpleNamespace(message_id=600)
+        await indicator.tick(bot)
+        assert indicator.message_id == 600
+
+        # Message is not modified -> treated cleanly, message_id preserved
+        clock.advance(6.0)
+        t1.current_activity = "step 2"
+        bot.edit_message_text.side_effect = BadRequest("Message is not modified")
+        await indicator.tick(bot)
+        assert indicator.message_id == 600
+
+        # RetryAfter (timedelta) backs off edits without crashing
+        clock.advance(6.0)
+        t1.current_activity = "step 3"
+        bot.edit_message_text.side_effect = RetryAfter(datetime.timedelta(seconds=10))
+        await indicator.tick(bot)
+        assert indicator.message_id == 600
+        calls_before_backoff = bot.edit_message_text.await_count
+        clock.advance(3.0)
+        t1.current_activity = "step 4"
+        await indicator.tick(bot)
+        assert bot.edit_message_text.await_count == calls_before_backoff
+
+        # Message to edit not found -> clears id, next tick recreates cleanly once
+        clock.advance(10.0)
+        bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        await indicator.tick(bot)
+        assert indicator.message_id is None
+
+        bot.send_message.return_value = SimpleNamespace(message_id=601)
+        bot.send_chat_action.side_effect = NetworkError("blip")
+        await indicator.tick(bot)
+        assert indicator.message_id == 601
+
+    @pytest.mark.asyncio
+    async def test_cleanup_stale_and_shutdown_message(self, tmp_path):
+        state_path = tmp_path / "bg_status.json"
+        state_path.write_text(json.dumps({"chat_id": 12345, "message_id": 777}), encoding="utf-8")
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: [],
+            state_path=state_path,
+        )
+        bot = _make_fake_bot()
+        bot.delete_message.side_effect = BadRequest("Message to delete not found")
+        gone = await indicator.cleanup_stale(bot)
+        assert gone is True
+        bot.delete_message.assert_awaited_once_with(chat_id=12345, message_id=777)
+        assert not state_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_watcher_loop_runs_and_cancels_cleanly(self, tmp_path):
+        t1 = _make_fake_task(900_000_001)
+        indicator = BgStatusIndicator(
+            chat_id=12345,
+            get_tasks=lambda: [t1],
+            state_path=tmp_path / "bg_status.json",
+            poll_interval=10.0,
+            edit_interval=10.0,
+        )
+        bot = _make_fake_bot(next_msg_id=888)
+        watcher = asyncio.create_task(indicator.run(lambda: bot))
+        await asyncio.sleep(0.05)
+        assert indicator.message_id == 888
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+
+
+class TestBotBgStatusIntegration:
+    @pytest.mark.asyncio
+    async def test_stop_bg_callback_cancels_headless_task_and_deletes_status(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._has_topics_enabled = False
+        bot._schedule_debounce = AsyncMock()
+
+        created = await bot.create_task("Long bg job", "Do work")
+        tid = created["thread_id"]
+        task = bot._find_task(tid)
+        assert task is not None and not task.has_topic
+        task.runner.is_processing = True
+        task.runner.cancel = AsyncMock()
+        task.runner.stop = AsyncMock()
+        task.status = "working"
+        task.turn_started = 1_700_000_000.0
+
+        await bot._bg_status.tick(bot._app.bot)
+        assert bot._bg_status.message_id is not None
+        live_mid = bot._bg_status.message_id
+
+        query = SimpleNamespace(
+            data=f"stop_bg:{tid}",
+            from_user=SimpleNamespace(id=964804554),
+            message=SimpleNamespace(chat_id=964804554, message_id=live_mid),
+            answer=AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query)
+        ctx = SimpleNamespace(bot=bot._app.bot)
+
+        await bot.handle_stop_bg_callback(update, ctx)
+        query.answer.assert_awaited_once()
+        task.runner.cancel.assert_awaited_once()
+        assert task.status == "closed"
+        bot._app.bot.delete_message.assert_awaited_once_with(chat_id=964804554, message_id=live_mid)
+        assert bot._bg_status.message_id is None
+
+        # Pressing again after closed reports already stopped cleanly
+        query2 = SimpleNamespace(
+            data=f"stop_bg:{tid}",
+            from_user=SimpleNamespace(id=964804554),
+            message=SimpleNamespace(chat_id=964804554, message_id=live_mid),
+            answer=AsyncMock(),
+        )
+        await bot.handle_stop_bg_callback(SimpleNamespace(callback_query=query2), ctx)
+        query2.answer.assert_awaited_once_with("Задача уже остановлена")
+
+    @pytest.mark.asyncio
+    async def test_stop_bg_callback_ignores_unauthorized_user(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._has_topics_enabled = False
+        bot._schedule_debounce = AsyncMock()
+        created = await bot.create_task("Protected", "Do work")
+        tid = created["thread_id"]
+        task = bot._find_task(tid)
+        task.runner.is_processing = True
+        task.runner.cancel = AsyncMock()
+
+        query = SimpleNamespace(
+            data=f"stop_bg:{tid}",
+            from_user=SimpleNamespace(id=999999999),
+            message=SimpleNamespace(chat_id=999999999, message_id=1),
+            answer=AsyncMock(),
+        )
+        await bot.handle_stop_bg_callback(SimpleNamespace(callback_query=query), SimpleNamespace(bot=bot._app.bot))
+        query.answer.assert_awaited_once()
+        task.runner.cancel.assert_not_awaited()
+        assert task.status != "closed"
+
+    @pytest.mark.asyncio
+    async def test_close_task_auto_deletes_status_message_when_last_headless_closes(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._has_topics_enabled = False
+        bot._schedule_debounce = AsyncMock()
+
+        created = await bot.create_task("Headless one", "Work")
+        tid = created["thread_id"]
+        task = bot._find_task(tid)
+        task.runner.is_processing = True
+        task.runner.cancel = AsyncMock()
+        task.status = "working"
+
+        await bot._bg_status.tick(bot._app.bot)
+        mid = bot._bg_status.message_id
+        assert mid is not None
+
+        await bot.close_task(tid, chat_id=task.chat_id)
+        await bot._bg_status.tick(bot._app.bot)
+        bot._app.bot.delete_message.assert_awaited_once_with(chat_id=964804554, message_id=mid)
+        assert bot._bg_status.message_id is None

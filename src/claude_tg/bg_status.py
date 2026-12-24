@@ -1,0 +1,475 @@
+"""Live status message and typing heartbeat for headless background tasks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
+
+logger = logging.getLogger(__name__)
+
+_MAX_MESSAGE_LEN = 4000
+_MAX_TITLE_LEN = 48
+_MAX_ACTIVITY_LEN = 60
+_MAX_BUTTON_TITLE_LEN = 18
+_MAX_STOP_BUTTONS = 6
+_BUTTONS_PER_ROW = 2
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds compactly (e.g. '15s', '2m 10s', '1h 5m')."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+
+def _compact_text(raw: str, max_len: int) -> str:
+    clean = " ".join((raw or "").replace("\r", " ").replace("\n", " ").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _retry_after_seconds(exc: RetryAfter, default: float = 5.0) -> float:
+    val = getattr(exc, "retry_after", None)
+    if val is None:
+        return default
+    total_seconds = getattr(val, "total_seconds", None)
+    if callable(total_seconds):
+        return max(0.5, float(total_seconds()))
+    try:
+        return max(0.5, float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def is_active_headless_task(task: Any) -> bool:
+    """Return True if task is an actively running headless background task."""
+    if not getattr(task, "is_task", False):
+        return False
+    if getattr(task, "has_topic", False):
+        return False
+    if getattr(task, "status", "") == "closed":
+        return False
+    runner = getattr(task, "runner", None)
+    is_processing = bool(getattr(runner, "is_processing", False)) if runner is not None else False
+    deferred_done = bool(getattr(task, "deferred_task_done", False))
+    has_bg = False
+    if runner is not None and hasattr(runner, "has_active_background_tasks"):
+        try:
+            has_bg = bool(runner.has_active_background_tasks())
+        except Exception:
+            has_bg = False
+    return is_processing or deferred_done or has_bg
+
+
+def _task_activity_text(task: Any) -> str:
+    status = getattr(task, "status", "") or ""
+    status_note = _compact_text(getattr(task, "status_note", "") or "", _MAX_ACTIVITY_LEN)
+    current = _compact_text(getattr(task, "current_activity", "") or "", _MAX_ACTIVITY_LEN)
+    runner = getattr(task, "runner", None)
+    is_processing = bool(getattr(runner, "is_processing", False)) if runner is not None else False
+    deferred_done = bool(getattr(task, "deferred_task_done", False))
+
+    bg_count = 0
+    if runner is not None and hasattr(runner, "active_background_task_ids"):
+        try:
+            bg_count = len(runner.active_background_task_ids())
+        except Exception:
+            bg_count = 0
+    if bg_count == 0 and deferred_done:
+        bg_count = int(getattr(task, "last_result_bg_tasks", 0) or 0)
+
+    if status == "needs_input" and status_note:
+        return f"⏳ {status_note}"
+
+    if is_processing:
+        base = current or status_note
+        if bg_count > 0:
+            suffix = f"ждёт субагентов: {bg_count}"
+            return f"{base} ({suffix})" if base else suffix
+        return base
+
+    # Not currently streaming a turn, but waiting on deferred/background subagents
+    if bg_count > 0:
+        return f"ждёт субагентов ({bg_count})"
+    if status_note:
+        return _compact_text(f"ждёт завершения — {status_note}", _MAX_ACTIVITY_LEN)
+    return "ждёт субагентов"
+
+
+def build_status_message(
+    tasks: list[Any],
+    *,
+    now: float | None = None,
+    started_fallback: dict[tuple[int, int], float] | None = None,
+) -> tuple[str, InlineKeyboardMarkup, tuple[tuple[tuple[str, str], ...], ...]]:
+    """Render compact status text, inline stop keyboard, and a comparable markup signature."""
+    now_ts = time.time() if now is None else now
+    header = f"⚙️ В фоне: {len(tasks)}"
+    lines: list[str] = [header]
+
+    for idx, task in enumerate(tasks):
+        tid = int(task.thread_id)
+        cid = int(task.chat_id)
+        title = _compact_text(task.title or f"Task {tid}", _MAX_TITLE_LEN)
+        activity = _task_activity_text(task)
+        started = float(getattr(task, "turn_started", 0.0) or 0.0)
+        if started <= 0.0 and started_fallback is not None:
+            started = started_fallback.get((cid, tid), 0.0)
+        if started <= 0.0:
+            started = float(getattr(task, "last_activity", now_ts) or now_ts)
+        elapsed = format_elapsed(now_ts - started)
+        act_part = f" — {activity}" if activity else ""
+        line = f"• {title}{act_part} ({elapsed})"
+
+        projected = "\n".join(lines + [line])
+        if len(projected) > _MAX_MESSAGE_LEN - 40:
+            remaining = len(tasks) - idx
+            lines.append(f"… и ещё {remaining}")
+            break
+        lines.append(line)
+
+    text = "\n".join(lines)
+    if len(text) > _MAX_MESSAGE_LEN:
+        text = text[: _MAX_MESSAGE_LEN - 1].rstrip() + "…"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(tasks) == 1:
+        tid = int(tasks[0].thread_id)
+        rows.append([InlineKeyboardButton("⏹ Стоп", callback_data=f"stop_bg:{tid}")])
+    elif len(tasks) > 1:
+        btn_items: list[InlineKeyboardButton] = []
+        for task in tasks[:_MAX_STOP_BUTTONS]:
+            tid = int(task.thread_id)
+            short_title = _compact_text(task.title or f"#{tid}", _MAX_BUTTON_TITLE_LEN)
+            btn_items.append(
+                InlineKeyboardButton(f"⏹ {short_title}", callback_data=f"stop_bg:{tid}")
+            )
+        for i in range(0, len(btn_items), _BUTTONS_PER_ROW):
+            rows.append(btn_items[i : i + _BUTTONS_PER_ROW])
+
+    markup = InlineKeyboardMarkup(rows)
+    sig = tuple(tuple((btn.text, str(btn.callback_data or "")) for btn in row) for row in rows)
+    return text, markup, sig
+
+
+class BgStatusIndicator:
+    """Maintains a single editable status message + typing heartbeat for headless tasks."""
+
+    def __init__(
+        self,
+        *,
+        chat_id: int,
+        get_tasks: Callable[[], list[Any]],
+        is_main_busy: Callable[[], bool] | None = None,
+        state_path: Path | None = None,
+        poll_interval: float = 1.0,
+        edit_interval: float = 6.0,
+        typing_interval: float = 4.5,
+        time_fn: Callable[[], float] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ):
+        self.chat_id = int(chat_id)
+        self._get_tasks = get_tasks
+        self._is_main_busy = is_main_busy or (lambda: False)
+        self._state_path = state_path
+        self.poll_interval = float(poll_interval)
+        self.edit_interval = float(edit_interval)
+        self.typing_interval = float(typing_interval)
+        self._time = time_fn or time.time
+        self._monotonic = monotonic_fn or time.monotonic
+
+        self._lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._message_id: int | None = None
+        self._last_text: str = ""
+        self._last_markup_sig: tuple[tuple[tuple[str, str], ...], ...] | None = None
+        self._last_edit_at: float = 0.0
+        self._last_typing_at: float = 0.0
+        self._backoff_until: float = 0.0
+        self._typing_backoff_until: float = 0.0
+        self._started_fallback: dict[tuple[int, int], float] = {}
+        self._stopped: bool = False
+
+    @property
+    def message_id(self) -> int | None:
+        return self._message_id
+
+    def notify(self) -> None:
+        """Wake the background watcher promptly after task lifecycle changes."""
+        self._wake.set()
+
+    def _load_persisted_message_id(self) -> tuple[int, int] | None:
+        if not self._state_path or not self._state_path.is_file():
+            return None
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            cid = int(data.get("chat_id") or 0)
+            mid = int(data.get("message_id") or 0)
+            if cid and mid:
+                return cid, mid
+        except Exception as e:
+            logger.debug("Failed to read bg_status state from %s: %s", self._state_path, e)
+        return None
+
+    def _save_persisted_message_id(self, message_id: int) -> None:
+        if not self._state_path:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"chat_id": self.chat_id, "message_id": int(message_id)}),
+                encoding="utf-8",
+            )
+            tmp.replace(self._state_path)
+        except Exception as e:
+            logger.debug("Failed to save bg_status state to %s: %s", self._state_path, e)
+
+    def _clear_persisted_message_id(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            self._state_path.unlink(missing_ok=True)
+        except Exception as e:
+            logger.debug("Failed to remove bg_status state %s: %s", self._state_path, e)
+
+    def _reset_local_message_state(self) -> None:
+        self._message_id = None
+        self._last_text = ""
+        self._last_markup_sig = None
+        self._last_edit_at = 0.0
+
+    def _active_tasks(self, now_wall: float) -> list[Any]:
+        active = [t for t in self._get_tasks() if is_active_headless_task(t)]
+        active.sort(
+            key=lambda t: (
+                float(getattr(t, "turn_started", 0.0) or 0.0)
+                or float(getattr(t, "last_activity", 0.0) or 0.0),
+                int(t.thread_id or 0),
+            )
+        )
+        live_keys: set[tuple[int, int]] = set()
+        for t in active:
+            key = (int(t.chat_id), int(t.thread_id))
+            live_keys.add(key)
+            if key not in self._started_fallback:
+                self._started_fallback[key] = now_wall
+        for stale in list(self._started_fallback.keys()):
+            if stale not in live_keys:
+                self._started_fallback.pop(stale, None)
+        return active
+
+    async def _delete_message(self, bot: Any, chat_id: int, message_id: int, *, timeout: float | None = None) -> bool:
+        """Delete a status message. Return True if gone (deleted or already missing)."""
+        if not bot or not hasattr(bot, "delete_message"):
+            return False
+        coro = bot.delete_message(chat_id=chat_id, message_id=message_id)
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                await coro
+            return True
+        except BadRequest as e:
+            msg = str(e).lower()
+            if "not found" in msg or "can't be deleted" in msg or "cant be deleted" in msg:
+                logger.debug("bg_status message %s already gone: %s", message_id, e)
+                return True
+            logger.warning("bg_status delete_message BadRequest (%s): %s", message_id, e)
+            return False
+        except RetryAfter as e:
+            self._backoff_until = self._monotonic() + _retry_after_seconds(e)
+            logger.debug("bg_status delete_message RetryAfter: %s", e)
+            return False
+        except (TimedOut, NetworkError, asyncio.TimeoutError) as e:
+            logger.debug("bg_status delete_message transient error (%s): %s", message_id, e)
+            return False
+        except TelegramError as e:
+            logger.warning("bg_status delete_message failed (%s): %s", message_id, e)
+            return False
+        except Exception as e:
+            logger.debug("bg_status delete_message unexpected error (%s): %s", message_id, e)
+            return False
+
+    async def cleanup_stale(self, bot: Any) -> bool:
+        """Delete an orphaned status message persisted from a previous bot process."""
+        async with self._lock:
+            persisted = self._load_persisted_message_id()
+            if not persisted:
+                return False
+            cid, mid = persisted
+            if self._message_id == mid:
+                return False
+            gone = await self._delete_message(bot, cid, mid, timeout=5.0)
+            if gone:
+                self._clear_persisted_message_id()
+            return gone
+
+    async def cleanup_message(self, bot: Any, *, timeout: float = 3.0) -> bool:
+        """Delete the currently live status message during stop/restart."""
+        async with self._lock:
+            mid = self._message_id
+            cid = self.chat_id
+            if mid is None:
+                return False
+            gone = await self._delete_message(bot, cid, mid, timeout=timeout)
+            if gone:
+                self._reset_local_message_state()
+                self._clear_persisted_message_id()
+            return gone
+
+    async def _maybe_send_typing(self, bot: Any, now_mono: float) -> None:
+        if not bot or not hasattr(bot, "send_chat_action"):
+            return
+        if self._is_main_busy():
+            return
+        if now_mono < self._typing_backoff_until:
+            return
+        if self._last_typing_at > 0.0 and (now_mono - self._last_typing_at) < self.typing_interval:
+            return
+        try:
+            await bot.send_chat_action(chat_id=self.chat_id, action="typing")
+            self._last_typing_at = now_mono
+        except RetryAfter as e:
+            self._typing_backoff_until = now_mono + _retry_after_seconds(e)
+            logger.debug("bg_status typing RetryAfter: %s", e)
+        except (TimedOut, NetworkError) as e:
+            logger.debug("bg_status typing transient error: %s", e)
+        except Exception as e:
+            logger.debug("bg_status typing failed: %s", e)
+
+    async def tick(self, bot: Any) -> None:
+        """Reconcile the live status message and typing heartbeat with active headless tasks."""
+        if not bot or not self.chat_id:
+            return
+        async with self._lock:
+            now_wall = self._time()
+            now_mono = self._monotonic()
+            active = self._active_tasks(now_wall)
+
+            if not active:
+                self._last_typing_at = 0.0
+                if self._message_id is not None and now_mono >= self._backoff_until:
+                    gone = await self._delete_message(bot, self.chat_id, self._message_id)
+                    if gone:
+                        self._reset_local_message_state()
+                        self._clear_persisted_message_id()
+                return
+
+            # Fire typing heartbeat while headless tasks are active
+            await self._maybe_send_typing(bot, now_mono)
+
+            if now_mono < self._backoff_until:
+                return
+
+            text, markup, sig = build_status_message(
+                active, now=now_wall, started_fallback=self._started_fallback
+            )
+
+            # Create status message once when none exists
+            if self._message_id is None:
+                try:
+                    sent = await bot.send_message(
+                        chat_id=self.chat_id,
+                        text=text,
+                        disable_notification=True,
+                        disable_web_page_preview=True,
+                        reply_markup=markup,
+                    )
+                    mid = getattr(sent, "message_id", None)
+                    if mid is not None:
+                        self._message_id = int(mid)
+                        self._last_text = text
+                        self._last_markup_sig = sig
+                        self._last_edit_at = now_mono
+                        self._save_persisted_message_id(self._message_id)
+                except RetryAfter as e:
+                    self._backoff_until = now_mono + _retry_after_seconds(e)
+                    logger.debug("bg_status send_message RetryAfter: %s", e)
+                except (TimedOut, NetworkError) as e:
+                    logger.debug("bg_status send_message transient error: %s", e)
+                except Exception as e:
+                    logger.warning("bg_status send_message failed: %s", e)
+                return
+
+            # Skip edit if nothing changed
+            if text == self._last_text and sig == self._last_markup_sig:
+                return
+
+            # Throttle edits to avoid flood limits
+            if self._last_edit_at > 0.0 and (now_mono - self._last_edit_at) < self.edit_interval:
+                return
+
+            try:
+                await bot.edit_message_text(
+                    chat_id=self.chat_id,
+                    message_id=self._message_id,
+                    text=text,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+                self._last_text = text
+                self._last_markup_sig = sig
+                self._last_edit_at = now_mono
+            except BadRequest as e:
+                msg = str(e).lower()
+                if "message is not modified" in msg:
+                    self._last_text = text
+                    self._last_markup_sig = sig
+                    self._last_edit_at = now_mono
+                elif (
+                    "message to edit not found" in msg
+                    or "message_id_invalid" in msg
+                    or "message can't be edited" in msg
+                    or "message cant be edited" in msg
+                ):
+                    logger.info(
+                        "bg_status message %s not editable (%s); will recreate on next tick",
+                        self._message_id,
+                        e,
+                    )
+                    self._reset_local_message_state()
+                    self._clear_persisted_message_id()
+                else:
+                    logger.warning("bg_status edit_message_text BadRequest: %s", e)
+            except RetryAfter as e:
+                self._backoff_until = now_mono + _retry_after_seconds(e)
+                logger.debug("bg_status edit_message_text RetryAfter: %s", e)
+            except (TimedOut, NetworkError) as e:
+                logger.debug("bg_status edit_message_text transient error: %s", e)
+            except Exception as e:
+                logger.warning("bg_status edit_message_text failed: %s", e)
+
+    async def run(self, get_bot: Callable[[], Any]) -> None:
+        """Background watcher loop. Exits cleanly when cancelled or stopped."""
+        self._stopped = False
+        while not self._stopped:
+            try:
+                self._wake.clear()
+                bot = get_bot()
+                if bot is not None:
+                    await self.tick(bot)
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=self.poll_interval)
+                except asyncio.TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("bg_status watcher error")
+                await asyncio.sleep(self.poll_interval)
