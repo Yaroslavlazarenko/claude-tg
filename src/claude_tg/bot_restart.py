@@ -101,7 +101,9 @@ class RestartResumeMixin:
         existing: dict | None = None,
     ) -> dict:
         msg_id, msg_text = self._extract_stream_message_info(chat.stream)
-        if msg_id is None and existing:
+        if msg_id is None and existing and chat.stream is None:
+            # Not while there is a stream: between two parts of an answer it has no live message,
+            # and the known one is a finished part, which the restart note must not replace
             msg_id = existing.get("stream_message_id")
         if not msg_text and existing:
             msg_text = str(existing.get("msg_text") or "")

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telegram import Update
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
@@ -654,3 +654,29 @@ class TestShutdown:
         await bot._save_and_mark_restarting_sessions(bot=ctx.bot)
         text = ctx.bot.edit_message_text.call_args.kwargs["text"]
         assert text.startswith("snake_case") and "<footer>" not in text and "&#95;" not in text
+
+    async def test_restart_between_two_parts_keeps_the_finished_part(self, tmp_path):
+        bot, ctx = make_bot(tmp_path)
+        chat = session(bot, tmp_path, chat_id=-100)  # a group: live messages instead of drafts
+        chat.runner.is_processing = True
+        stream = chat.stream = bot._new_stream(ctx, chat_id=-100)
+        await stream.start()
+        await until(lambda: stream._current_msg)
+        assert bot._upsert_restart_resume_entry(chat)["stream_message_id"] == 5  # as on every tool call
+
+        ctx.bot.send_message.side_effect = RetryAfter(60)  # the next live message has to wait
+        await stream.push_text("Part one.===MSG===Part two.")
+        await until(lambda: not stream._finished and stream._current_msg is None)
+        ctx.bot.edit_message_text.reset_mock()
+        [entry] = await bot._save_and_mark_restarting_sessions(bot=ctx.bot)
+        stream._task.cancel()
+        ctx.bot.edit_message_text.assert_not_awaited()
+        assert entry["stream_message_id"] is None
+
+    def test_message_id_is_kept_once_the_stream_is_gone(self, tmp_path):
+        bot, _ = make_bot(tmp_path)
+        chat = session(bot, tmp_path, chat_id=-100)
+        chat.stream = SimpleNamespace(_current_msg=SimpleNamespace(message_id=5))
+        bot._upsert_restart_resume_entry(chat)
+        chat.stream = None
+        assert bot._upsert_restart_resume_entry(chat)["stream_message_id"] == 5
