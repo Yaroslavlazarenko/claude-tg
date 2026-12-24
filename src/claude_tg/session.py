@@ -85,8 +85,9 @@ class _ChatSession:
         env_overrides: dict[str, str] = {}
         if chat_id:
             env_overrides["TELEGRAM_CHAT_ID"] = str(chat_id)
-        if config.trigger_port:
+        if config.api_token:  # without it the local API is off
             env_overrides["CLAUDE_TG_TRIGGER_PORT"] = str(config.trigger_port)
+            env_overrides["CLAUDE_TG_API_TOKEN"] = config.api_token
 
         if self.thread_id is not None:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}_{self.thread_id}.json"

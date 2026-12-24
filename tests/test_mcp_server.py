@@ -272,3 +272,31 @@ class TestThreadIdAndChatIdPropagation:
         assert "Message sent" in res
         assert "message_thread_id" not in mock_bot.send_message.call_args.kwargs
         assert "message_thread_id" not in mock_bot.do_api_request.call_args.kwargs["api_kwargs"]
+
+
+class TestRedownload:
+    @pytest.mark.parametrize("filename, file_path, expected", [
+        ("report.pdf", "documents/file_1.pdf", "report.pdf"),
+        (None, "documents/file_1.pdf", "file_1.pdf"),
+        ("../../.bashrc", None, ".bashrc"),
+        ("/etc/cron.d/job", None, "job"),
+        ("reports/../..", None, "file_BQACAgIAAxkB"),
+        ("..", None, "file_BQACAgIAAxkB"),
+        (".", None, "file_BQACAgIAAxkB"),
+        (None, None, "file_BQACAgIAAxkB"),
+    ])
+    def test_file_always_lands_in_the_uploads_dir(self, tmp_path, filename, file_path, expected):
+        from claude_tg.mcp_server import redownload_telegram_file
+
+        tg_file = MagicMock(file_path=file_path, download_to_drive=AsyncMock())
+        mock_bot = _mock_bot()
+        mock_bot.get_file = AsyncMock(return_value=tg_file)
+        uploads = MagicMock(upload_dir=str(tmp_path))
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok"}, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot), \
+             patch("claude_tg.media.MediaHandler", return_value=uploads):
+            result = asyncio.run(redownload_telegram_file("BQACAgIAAxkBAAIB", filename))
+
+        tg_file.download_to_drive.assert_awaited_once_with(str(tmp_path / expected))
+        assert result == f"Downloaded to {tmp_path / expected}"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from .api_token import TOKEN_ENV, read_token, token_source
 from .conversation_log import ConversationLog
 
 mcp = MCPServer("claude-tg")
@@ -285,9 +286,10 @@ async def redownload_telegram_file(file_id: str, filename: str | None = None) ->
     try:
         async with bot:
             tg_file = await bot.get_file(file_id)
-            target_name = filename or (
-                Path(tg_file.file_path).name if tg_file.file_path else f"file_{file_id[:12]}"
-            )
+            # Only the base name: the caller must not pick a place outside the uploads dir.
+            target_name = Path(filename or tg_file.file_path or "").name
+            if target_name in ("", ".."):
+                target_name = f"file_{file_id[:12]}"
             local_path = os.path.join(media.upload_dir, target_name)
             await tg_file.download_to_drive(local_path)
         return f"Downloaded to {local_path}"
@@ -335,7 +337,7 @@ async def ask_user_with_buttons(
     # Build message: full option text lives in the BODY (never truncated by Telegram),
     # buttons are compact numbers so long labels stay fully readable. (fix 2026-06-28:
     # inline-button labels were cut to ~30 chars / 2-per-row → user couldn't read them.)
-    from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram import Bot
     from .askq_ui import build_ask_text, build_ask_keyboard
 
     text = build_ask_text(question, options, [], multi_select)
@@ -384,15 +386,32 @@ def _task_api_request_sync(method: str, path: str, payload: dict | None = None, 
     import urllib.error
     import urllib.request
 
+    # The bot passes its token in the environment; when started elsewhere, take it from the bot's work dir.
+    work_dir = os.environ.get("CLAUDE_WORK_DIR", "")  # "" is the current directory
+    try:
+        token = read_token(work_dir)
+    except (OSError, ValueError) as e:
+        return json.dumps({"error": f"Cannot read the API token of the claude-tg bot: {e}"}, ensure_ascii=False)
+
     url = _task_api_base() + path
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # Ignore http_proxy: the token must not leave this machine.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
+        if e.code == 401:
+            used = "refused the token from" if token else "needs a token, and there is none in"
+            body = (
+                f"the claude-tg bot {used} {token_source(work_dir)}. Start claude-tg-mcp with CLAUDE_WORK_DIR "
+                f"set to the bot's work dir, or with {TOKEN_ENV} set to its token. The bot says: {body}"
+            )
         return json.dumps({"error": f"HTTP {e.code}: {body}"}, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"error": str(e)}, ensure_ascii=False)
@@ -424,13 +443,21 @@ async def create_task(
 
 @mcp.tool()
 async def list_tasks() -> str:
-    """List all active Tasks (forum topics) with their status, current activity, and thread_id."""
+    """List all active Tasks (forum topics) with their status, current activity, and thread_id.
+
+    A task with work in the background has a `background` list with the `kind` ("shell" is a command,
+    "agent" a subagent), `description` and `elapsed_seconds` of each item: do not report commands as agents.
+    """
     return await asyncio.to_thread(_task_api_request_sync, "GET", "/tasks")
 
 
 @mcp.tool()
 async def get_task_status(thread_id: int) -> str:
-    """Read live progress and recent events of a running or idle Task by its thread_id."""
+    """Read live progress and recent events of a running or idle Task by its thread_id.
+
+    If the task has work in the background, `background` lists the `kind` ("shell" is a command, "agent" a
+    subagent), `description` and `elapsed_seconds` of each item: do not report commands as agents.
+    """
     cid = _env_chat_id()
     path = f"/tasks/{int(thread_id)}?chat_id={cid}" if cid else f"/tasks/{int(thread_id)}"
     return await asyncio.to_thread(_task_api_request_sync, "GET", path)
