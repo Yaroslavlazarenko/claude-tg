@@ -1,34 +1,29 @@
-"""Automatic periodic updater for Claude Code CLI."""
+"""Automatic periodic updater for claude-agent-sdk (and its bundled Claude Code CLI)."""
 import asyncio
+import importlib.metadata
 import json
 import logging
-import os
 import re
 import shutil
+import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PACKAGE = "@anthropic-ai/claude-code"
+DEFAULT_PACKAGE = "claude-agent-sdk"
+PYPI_URL_TEMPLATE = "https://pypi.org/pypi/{package}/json"
+_MCP_CONSTRAINT = "mcp>=2,<3"
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$")
-_CLI_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
-
-
-@dataclass
-class ClaudeInstall:
-    kind: str  # "npm" | "native"
-    package: str
-    version: str
-    pkg_json: Path | None = None
-    prefix: str | None = None
 
 
 @dataclass
 class UpdateCheck:
-    install: ClaudeInstall
+    package: str
     current_version: str
-    latest_version: str | None
+    latest_version: str
 
 
 @dataclass
@@ -64,63 +59,58 @@ def is_newer_version(latest: str, current: str) -> bool:
     return pre_l > pre_c
 
 
-def detect_claude_install(package: str = DEFAULT_PACKAGE) -> ClaudeInstall | None:
-    """Inspect `claude` in PATH to determine install method and current version."""
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
-        return None
-
+def get_installed_sdk_version(package: str = DEFAULT_PACKAGE) -> str:
+    """Return the installed version of `package` in the current Python environment."""
     try:
-        real_bin = Path(claude_bin).resolve()
-    except OSError:
-        real_bin = Path(claude_bin)
+        return importlib.metadata.version(package).strip()
+    except importlib.metadata.PackageNotFoundError:
+        return ""
 
-    pkg_json = real_bin.parent.parent / "package.json"
-    if pkg_json.is_file():
-        try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = None
-        if isinstance(data, dict) and data.get("name") == package and isinstance(data.get("version"), str):
-            npm_prefix: str | None = None
-            parents = pkg_json.parents
-            scope = package.split("/")[0] if "/" in package else ""
-            if scope:
-                if (
-                    len(parents) >= 5
-                    and parents[1].name == scope
-                    and parents[2].name == "node_modules"
-                    and parents[3].name == "lib"
-                ):
-                    npm_prefix = str(parents[4])
-            elif (
-                len(parents) >= 4
-                and parents[1].name == "node_modules"
-                and parents[2].name == "lib"
-            ):
-                npm_prefix = str(parents[3])
-            return ClaudeInstall(
-                kind="npm",
-                package=package,
-                version=data["version"].strip(),
-                pkg_json=pkg_json,
-                prefix=npm_prefix,
-            )
 
-    return ClaudeInstall(kind="native", package=package, version="")
+def find_uv_binary() -> str | None:
+    """Locate the `uv` executable, checking common install paths if absent from PATH."""
+    uv = shutil.which("uv")
+    if uv:
+        return uv
+    home = Path.home()
+    for candidate in (
+        home / ".local" / "bin" / "uv",
+        home / ".hermes" / "bin" / "uv",
+        home / ".cargo" / "bin" / "uv",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _fetch_latest_pypi_version_sync(package: str, timeout: float = 20.0) -> str | None:
+    url = PYPI_URL_TEMPLATE.format(package=package)
+    req = urllib.request.Request(url, headers={"User-Agent": "claude-tg-updater/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        logger.warning("Failed to query PyPI for %s: %s", package, e)
+        return None
+    info = data.get("info") if isinstance(data, dict) else None
+    version = info.get("version") if isinstance(info, dict) else None
+    return version.strip() if isinstance(version, str) and version.strip() else None
+
+
+async def fetch_latest_pypi_version(package: str = DEFAULT_PACKAGE, timeout: float = 20.0) -> str | None:
+    """Fetch the latest published version of `package` from PyPI."""
+    return await asyncio.to_thread(_fetch_latest_pypi_version_sync, package, timeout)
 
 
 async def _run_cmd(
     cmd: list[str],
     *,
     timeout: float,
-    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -138,136 +128,65 @@ async def _run_cmd(
     )
 
 
-async def get_cli_version() -> str:
-    """Query `claude --version` and extract version string."""
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
-        return ""
+async def _read_installed_version_fresh(package: str) -> str:
+    """Read installed version in a fresh subprocess so dist-info cache is never stale."""
+    code = f"import importlib.metadata; print(importlib.metadata.version({package!r}))"
     try:
-        rc, out, _ = await _run_cmd([claude_bin, "--version"], timeout=15)
+        rc, out, _ = await _run_cmd([sys.executable, "-c", code], timeout=15)
     except (OSError, asyncio.TimeoutError):
         return ""
-    if rc != 0:
-        return ""
-    m = _CLI_VERSION_RE.search(out)
-    return m.group(1) if m else ""
+    return out.splitlines()[-1].strip() if rc == 0 and out else ""
 
 
 async def check_for_update(package: str = DEFAULT_PACKAGE) -> UpdateCheck | None:
-    """Return UpdateCheck if an update should be attempted, else None."""
-    install = detect_claude_install(package=package)
-    if install is None:
-        logger.debug("claude binary not found in PATH; skipping update check")
+    """Return UpdateCheck if a newer `claude-agent-sdk` is available on PyPI."""
+    current = get_installed_sdk_version(package)
+    if not current:
+        logger.debug("%s is not installed; skipping update check", package)
         return None
-
-    if install.kind == "npm":
-        npm_bin = shutil.which("npm")
-        if not npm_bin:
-            logger.warning("npm not found in PATH; cannot check Claude Code updates")
-            return None
-        try:
-            rc, out, err = await _run_cmd([npm_bin, "view", install.package, "version"], timeout=30)
-        except asyncio.TimeoutError:
-            logger.warning("npm view timed out checking %s", install.package)
-            return None
-        except OSError as e:
-            logger.warning("npm view failed: %s", e)
-            return None
-        if rc != 0 or not out:
-            logger.warning("npm view returned rc=%d: %s", rc, err[:300])
-            return None
-        latest = out.splitlines()[-1].strip()
-        if is_newer_version(latest, install.version):
-            return UpdateCheck(
-                install=install,
-                current_version=install.version,
-                latest_version=latest,
-            )
+    latest = await fetch_latest_pypi_version(package)
+    if not latest:
         return None
-
-    # Native installer fallback: `claude update` handles its own version check.
-    current = await get_cli_version()
-    return UpdateCheck(install=install, current_version=current, latest_version=None)
+    if is_newer_version(latest, current):
+        return UpdateCheck(
+            package=package,
+            current_version=current,
+            latest_version=latest,
+        )
+    return None
 
 
 async def apply_update(check: UpdateCheck) -> UpdateResult:
-    """Install the pending Claude Code update."""
-    install = check.install
+    """Upgrade `claude-agent-sdk` in the current venv while keeping `mcp>=2,<3`."""
     old_version = check.current_version
-
-    if install.kind == "npm":
-        npm_bin = shutil.which("npm")
-        if not npm_bin:
-            return UpdateResult(
-                updated=False,
-                old_version=old_version,
-                new_version=old_version,
-                error="npm not found in PATH",
-            )
-        cmd = [
-            npm_bin,
-            "install",
-            "-g",
-            f"{install.package}@latest",
-            "--no-audit",
-            "--no-fund",
-            "--loglevel=error",
-        ]
-        if install.prefix:
-            cmd.extend(["--prefix", install.prefix])
-
-        try:
-            rc, out, err = await _run_cmd(cmd, timeout=300)
-        except asyncio.TimeoutError:
-            return UpdateResult(
-                updated=False,
-                old_version=old_version,
-                new_version=old_version,
-                error="npm install timed out (300s)",
-            )
-        except OSError as e:
-            return UpdateResult(
-                updated=False,
-                old_version=old_version,
-                new_version=old_version,
-                error=str(e),
-            )
-
-        if rc != 0:
-            detail = (err or out or f"rc={rc}")[:400]
-            return UpdateResult(
-                updated=False,
-                old_version=old_version,
-                new_version=old_version,
-                error=f"npm install failed (rc={rc}): {detail}",
-            )
-
-        new_install = detect_claude_install(package=install.package)
-        new_version = (new_install.version if new_install and new_install.version else "") or await get_cli_version() or old_version
-        return UpdateResult(
-            updated=bool(new_version and new_version != old_version),
-            old_version=old_version,
-            new_version=new_version,
-        )
-
-    # Native fallback
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
+    uv_bin = find_uv_binary()
+    if not uv_bin:
         return UpdateResult(
             updated=False,
             old_version=old_version,
             new_version=old_version,
-            error="claude binary not found",
+            error="uv not found in PATH or standard locations",
         )
-    clean_env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}
+
+    cmd = [
+        uv_bin,
+        "pip",
+        "install",
+        "--python",
+        sys.executable,
+        "--upgrade-package",
+        check.package,
+        check.package,
+        _MCP_CONSTRAINT,
+    ]
     try:
-        rc, out, err = await _run_cmd([claude_bin, "update"], timeout=300, env=clean_env)
+        rc, out, err = await _run_cmd(cmd, timeout=300)
     except asyncio.TimeoutError:
         return UpdateResult(
             updated=False,
             old_version=old_version,
             new_version=old_version,
-            error="claude update timed out (300s)",
+            error="uv pip install timed out (300s)",
         )
     except OSError as e:
         return UpdateResult(
@@ -276,17 +195,19 @@ async def apply_update(check: UpdateCheck) -> UpdateResult:
             new_version=old_version,
             error=str(e),
         )
+
     if rc != 0:
         detail = (err or out or f"rc={rc}")[:400]
         return UpdateResult(
             updated=False,
             old_version=old_version,
             new_version=old_version,
-            error=f"claude update failed (rc={rc}): {detail}",
+            error=f"uv pip install failed (rc={rc}): {detail}",
         )
-    new_version = await get_cli_version() or old_version
+
+    new_version = await _read_installed_version_fresh(check.package) or old_version
     return UpdateResult(
-        updated=bool(old_version and new_version and new_version != old_version),
+        updated=bool(new_version and new_version != old_version),
         old_version=old_version,
         new_version=new_version,
     )

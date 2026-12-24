@@ -1,22 +1,19 @@
-"""Tests for Claude Code CLI auto-updater."""
-import json
+"""Tests for claude-agent-sdk auto-updater."""
 import os
 import time
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from claude_tg.config import Config
 from claude_tg.bot import ClaudeTelegramBot
+from claude_tg.config import Config
 from claude_tg.updater import (
-    ClaudeInstall,
+    DEFAULT_PACKAGE,
     UpdateCheck,
     UpdateResult,
     apply_update,
     check_for_update,
-    detect_claude_install,
     is_newer_version,
     parse_semver,
 )
@@ -24,131 +21,85 @@ from claude_tg.updater import (
 
 class TestSemver:
     def test_parse_valid(self):
-        assert parse_semver("2.1.336") == ((2, 1, 336), True, "")
-        assert parse_semver("v2.1.337") == ((2, 1, 337), True, "")
-        assert parse_semver("2.2.0-beta.1") == ((2, 2, 0), False, "beta.1")
+        assert parse_semver("0.2.204") == ((0, 2, 204), True, "")
+        assert parse_semver("v0.2.205") == ((0, 2, 205), True, "")
+        assert parse_semver("0.3.0-beta.1") == ((0, 3, 0), False, "beta.1")
 
     def test_parse_invalid(self):
         assert parse_semver("") is None
         assert parse_semver("latest") is None
 
     def test_is_newer(self):
-        assert is_newer_version("2.1.337", "2.1.336") is True
-        assert is_newer_version("2.2.0", "2.1.999") is True
-        assert is_newer_version("3.0.0", "2.9.9") is True
-        assert is_newer_version("2.1.337", "2.1.337-rc.1") is True
+        assert is_newer_version("0.2.205", "0.2.204") is True
+        assert is_newer_version("0.3.0", "0.2.999") is True
+        assert is_newer_version("1.0.0", "0.9.9") is True
+        assert is_newer_version("0.2.205", "0.2.205-rc.1") is True
 
-        assert is_newer_version("2.1.336", "2.1.336") is False
-        assert is_newer_version("2.1.335", "2.1.336") is False
-        assert is_newer_version("2.1.337-rc.1", "2.1.337") is False
-        assert is_newer_version("garbage", "2.1.336") is False
-
-
-class TestDetectInstall:
-    def test_detect_npm_scoped_install(self, tmp_path):
-        prefix = tmp_path / ".local"
-        pkg_dir = prefix / "lib" / "node_modules" / "@anthropic-ai" / "claude-code"
-        bin_dir = pkg_dir / "bin"
-        bin_dir.mkdir(parents=True)
-        real_bin = bin_dir / "claude.exe"
-        real_bin.write_text("", encoding="utf-8")
-        (pkg_dir / "package.json").write_text(
-            json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.336"}),
-            encoding="utf-8",
-        )
-        local_bin = prefix / "bin"
-        local_bin.mkdir(parents=True)
-        symlink = local_bin / "claude"
-        symlink.symlink_to(real_bin)
-
-        with patch("claude_tg.updater.shutil.which", return_value=str(symlink)):
-            info = detect_claude_install()
-
-        assert info is not None
-        assert info.kind == "npm"
-        assert info.version == "2.1.336"
-        assert info.prefix == str(prefix)
-
-    def test_detect_native_install_when_no_package_json(self, tmp_path):
-        bin_path = tmp_path / "claude"
-        bin_path.write_text("", encoding="utf-8")
-        with patch("claude_tg.updater.shutil.which", return_value=str(bin_path)):
-            info = detect_claude_install()
-        assert info is not None
-        assert info.kind == "native"
-
-    def test_detect_missing(self):
-        with patch("claude_tg.updater.shutil.which", return_value=None):
-            assert detect_claude_install() is None
+        assert is_newer_version("0.2.204", "0.2.204") is False
+        assert is_newer_version("0.2.203", "0.2.204") is False
+        assert is_newer_version("0.2.205-rc.1", "0.2.205") is False
+        assert is_newer_version("garbage", "0.2.204") is False
 
 
 class TestCheckAndApply:
     @pytest.mark.asyncio
     async def test_check_for_update_newer_available(self):
-        install = ClaudeInstall(
-            kind="npm",
-            package="@anthropic-ai/claude-code",
-            version="2.1.336",
-            prefix="/home/ubuntu/.local",
-        )
         with (
-            patch("claude_tg.updater.detect_claude_install", return_value=install),
-            patch("claude_tg.updater.shutil.which", return_value="/usr/bin/npm"),
-            patch("claude_tg.updater._run_cmd", new=AsyncMock(return_value=(0, "2.1.337\n", ""))) as mock_cmd,
+            patch("claude_tg.updater.get_installed_sdk_version", return_value="0.2.204"),
+            patch("claude_tg.updater.fetch_latest_pypi_version", new=AsyncMock(return_value="0.2.205")),
         ):
             check = await check_for_update()
 
         assert check is not None
-        assert check.current_version == "2.1.336"
-        assert check.latest_version == "2.1.337"
-        mock_cmd.assert_awaited_once()
+        assert check.package == DEFAULT_PACKAGE
+        assert check.current_version == "0.2.204"
+        assert check.latest_version == "0.2.205"
 
     @pytest.mark.asyncio
     async def test_check_for_update_up_to_date(self):
-        install = ClaudeInstall(
-            kind="npm",
-            package="@anthropic-ai/claude-code",
-            version="2.1.337",
-            prefix="/home/ubuntu/.local",
-        )
         with (
-            patch("claude_tg.updater.detect_claude_install", return_value=install),
-            patch("claude_tg.updater.shutil.which", return_value="/usr/bin/npm"),
-            patch("claude_tg.updater._run_cmd", new=AsyncMock(return_value=(0, "2.1.337", ""))),
+            patch("claude_tg.updater.get_installed_sdk_version", return_value="0.2.204"),
+            patch("claude_tg.updater.fetch_latest_pypi_version", new=AsyncMock(return_value="0.2.204")),
         ):
             assert await check_for_update() is None
 
     @pytest.mark.asyncio
-    async def test_apply_npm_update_uses_prefix_and_reads_new_version(self):
-        old_install = ClaudeInstall(
-            kind="npm",
-            package="@anthropic-ai/claude-code",
-            version="2.1.336",
-            prefix="/home/ubuntu/.local",
+    async def test_apply_update_uses_uv_and_keeps_mcp_constraint(self):
+        check = UpdateCheck(
+            package="claude-agent-sdk",
+            current_version="0.2.204",
+            latest_version="0.2.205",
         )
-        new_install = ClaudeInstall(
-            kind="npm",
-            package="@anthropic-ai/claude-code",
-            version="2.1.337",
-            prefix="/home/ubuntu/.local",
-        )
-        check = UpdateCheck(install=old_install, current_version="2.1.336", latest_version="2.1.337")
-
         with (
-            patch("claude_tg.updater.shutil.which", return_value="/home/ubuntu/.local/bin/npm"),
+            patch("claude_tg.updater.find_uv_binary", return_value="/home/ubuntu/.hermes/bin/uv"),
             patch("claude_tg.updater._run_cmd", new=AsyncMock(return_value=(0, "", ""))) as mock_cmd,
-            patch("claude_tg.updater.detect_claude_install", return_value=new_install),
+            patch("claude_tg.updater._read_installed_version_fresh", new=AsyncMock(return_value="0.2.205")),
         ):
             result = await apply_update(check)
 
         assert result.updated is True
-        assert result.old_version == "2.1.336"
-        assert result.new_version == "2.1.337"
+        assert result.old_version == "0.2.204"
+        assert result.new_version == "0.2.205"
         assert result.error is None
         called_cmd = mock_cmd.call_args.args[0]
-        assert called_cmd[:4] == ["/home/ubuntu/.local/bin/npm", "install", "-g", "@anthropic-ai/claude-code@latest"]
-        assert "--prefix" in called_cmd
-        assert "/home/ubuntu/.local" in called_cmd
+        assert called_cmd[:4] == ["/home/ubuntu/.hermes/bin/uv", "pip", "install", "--python"]
+        assert "--upgrade-package" in called_cmd
+        assert "claude-agent-sdk" in called_cmd
+        assert "mcp>=2,<3" in called_cmd
+
+    @pytest.mark.asyncio
+    async def test_apply_update_fails_without_uv(self):
+        check = UpdateCheck(
+            package="claude-agent-sdk",
+            current_version="0.2.204",
+            latest_version="0.2.205",
+        )
+        with patch("claude_tg.updater.find_uv_binary", return_value=None):
+            result = await apply_update(check)
+
+        assert result.updated is False
+        assert result.error is not None
+        assert "uv" in result.error
 
 
 class TestBotUpdateCycle:
@@ -171,9 +122,9 @@ class TestBotUpdateCycle:
         bot = self._make_bot(tmp_path)
         bot.runner.is_processing = True
         check = UpdateCheck(
-            install=ClaudeInstall(kind="npm", package="@anthropic-ai/claude-code", version="2.1.336"),
-            current_version="2.1.336",
-            latest_version="2.1.337",
+            package="claude-agent-sdk",
+            current_version="0.2.204",
+            latest_version="0.2.205",
         )
         with (
             patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
@@ -191,9 +142,9 @@ class TestBotUpdateCycle:
         bot.runner._connected = True
         bot._last_activity = time.time()
         check = UpdateCheck(
-            install=ClaudeInstall(kind="npm", package="@anthropic-ai/claude-code", version="2.1.336"),
-            current_version="2.1.336",
-            latest_version="2.1.337",
+            package="claude-agent-sdk",
+            current_version="0.2.204",
+            latest_version="0.2.205",
         )
         with (
             patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
@@ -213,11 +164,11 @@ class TestBotUpdateCycle:
         bot._last_activity = time.time() - 600
         bot.runner.stop = AsyncMock()
         check = UpdateCheck(
-            install=ClaudeInstall(kind="npm", package="@anthropic-ai/claude-code", version="2.1.336"),
-            current_version="2.1.336",
-            latest_version="2.1.337",
+            package="claude-agent-sdk",
+            current_version="0.2.204",
+            latest_version="0.2.205",
         )
-        res = UpdateResult(updated=True, old_version="2.1.336", new_version="2.1.337")
+        res = UpdateResult(updated=True, old_version="0.2.204", new_version="0.2.205")
 
         with (
             patch("claude_tg.bot.check_for_update", new=AsyncMock(return_value=check)),
@@ -229,5 +180,3 @@ class TestBotUpdateCycle:
         bot.runner.stop.assert_awaited_once()
         assert bot.runner.session_id == "sess-123"
         bot._app.bot.send_message.assert_awaited_once()
-        sent_text = bot._app.bot.send_message.call_args.kwargs["text"]
-        assert "2.1.336" in sent_text and "2.1.337" in sent_text

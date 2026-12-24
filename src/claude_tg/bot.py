@@ -2,6 +2,7 @@
 import json
 import uuid
 import os
+import signal
 import sys
 import time
 import asyncio
@@ -1396,9 +1397,9 @@ class ClaudeTelegramBot:
             return "error"
 
         if result.updated:
-            logger.info("Claude Code auto-updated: %s -> %s", result.old_version, result.new_version)
+            logger.info("claude-agent-sdk auto-updated: %s -> %s", result.old_version, result.new_version)
             if self.config.claude_update_notify and self._app:
-                msg = f"⬆️ Claude Code обновился: {result.old_version} → {result.new_version}"
+                msg = f"⬆️ claude-agent-sdk обновился: {result.old_version} → {result.new_version} (перезапуск…)"
                 try:
                     await self._app.bot.send_message(
                         chat_id=self.config.chat_id,
@@ -1413,7 +1414,7 @@ class ClaudeTelegramBot:
         return "up_to_date"
 
     async def _watch_claude_updates(self):
-        """Периодически проверяет и подтягивает обновления Claude Code CLI."""
+        """Периодически проверяет и подтягивает обновления claude-agent-sdk."""
         interval = self.config.claude_update_interval
         if interval <= 0:
             return
@@ -1424,10 +1425,15 @@ class ClaudeTelegramBot:
                 status = await self._run_claude_update_cycle()
                 if status == "retry":
                     next_sleep = min(60, interval)
+                elif status == "updated":
+                    logger.info("Restarting claude-tg to load updated claude-agent-sdk")
+                    await asyncio.sleep(1.0)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Claude Code auto-updater error")
+                logger.exception("claude-agent-sdk auto-updater error")
             await asyncio.sleep(next_sleep)
 
     # --- Trigger server ---

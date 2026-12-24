@@ -5,11 +5,11 @@ import os
 import uuid
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from .conversation_log import ConversationLog
 
-mcp = FastMCP("claude-tg")
+mcp = MCPServer("claude-tg")
 
 
 @mcp.tool()
