@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -12,6 +13,9 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
+
+from .formatter import format_tool_call
+from .runner import BackgroundTask
 
 logger = logging.getLogger(__name__)
 
@@ -76,76 +80,141 @@ def is_active_headless_task(task: Any) -> bool:
     return is_processing or deferred_done or has_bg
 
 
-def _task_activity_text(task: Any) -> str:
-    status = getattr(task, "status", "") or ""
-    status_note = _compact_text(getattr(task, "status_note", "") or "", _MAX_ACTIVITY_LEN)
-    current = _compact_text(getattr(task, "current_activity", "") or "", _MAX_ACTIVITY_LEN)
-    runner = getattr(task, "runner", None)
-    is_processing = bool(getattr(runner, "is_processing", False)) if runner is not None else False
-    deferred_done = bool(getattr(task, "deferred_task_done", False))
+# Raw activity such as `Bash({"command": "pytest -q"})`, usually cut off inside the JSON
+_RAW_TOOL_CALL = re.compile(r"([^\s(]+)\((\{.*)?\)", re.DOTALL)
+_JSON_TEXT_FIELD = re.compile(r'"(\w+)": "((?:[^"\\]|\\.)*)("?)', re.DOTALL)
 
-    bg_count = 0
-    if runner is not None and hasattr(runner, "active_background_task_ids"):
+
+def _tool_line(activity: str) -> str:
+    """Show a raw tool call the way the chat does; anything else is returned as is."""
+    match = _RAW_TOOL_CALL.fullmatch(activity)
+    if not match:
+        return activity
+    args: dict[str, str] = {}
+    for key, value, closed in _JSON_TEXT_FIELD.findall(match[2] or ""):
         try:
-            bg_count = len(runner.active_background_task_ids())
-        except Exception:
-            bg_count = 0
-    if bg_count == 0 and deferred_done:
-        bg_count = int(getattr(task, "last_result_bg_tasks", 0) or 0)
+            value = json.loads(f'"{value}"')
+        except ValueError:
+            pass  # cut inside an escape sequence
+        args.setdefault(key, value if closed else value + "…")
+    return format_tool_call(match[1], args)
 
-    if status == "needs_input" and status_note:
-        return f"⏳ {status_note}"
 
-    if is_processing:
-        base = current or status_note
-        if bg_count > 0:
-            suffix = f"waiting for subagents: {bg_count}"
-            return f"{base} ({suffix})" if base else suffix
-        return base
+def _tool_in_flight(task: Any) -> str:
+    """The tool call the turn is busy with, "" while Claude thinks or writes."""
+    activity = task.current_activity or ""
+    # Subagents are named from the runner's list, which knows when they finish
+    if task.activity_over or activity.startswith(("subagent: ", "🤖")):
+        return ""
+    return _compact_text(_tool_line(activity), _MAX_ACTIVITY_LEN)
 
-    # Not currently streaming a turn, but waiting on deferred/background subagents
-    if bg_count > 0:
-        return f"waiting for subagents ({bg_count})"
-    if status_note:
-        return _compact_text(f"waiting to finish — {status_note}", _MAX_ACTIVITY_LEN)
-    return "waiting for subagents"
+
+def _with_names(head: str, work: list[BackgroundTask]) -> str:
+    names = ", ".join(t.description for t in work if t.description)
+    return f"{head}: {names}" if names else head
+
+
+def _work_text(work: list[BackgroundTask]) -> str:
+    """Name running commands and subagents, e.g. `running: npm test · waiting for 1 subagent`."""
+    agents = [t for t in work if t.kind == "agent"]
+    jobs = [t for t in work if t.kind != "agent"]
+    if not jobs:
+        head = "waiting for subagent" if len(agents) == 1 else f"waiting for {len(agents)} subagents"
+        return _compact_text(_with_names(head, agents), _MAX_ACTIVITY_LEN)
+    noun = "commands" if all(t.kind == "shell" for t in jobs) else "jobs"
+    head = "running" if len(jobs) == 1 else f"running {len(jobs)} {noun}"
+    tail = f" · waiting for {len(agents)} subagent{'s' if len(agents) > 1 else ''}" if agents else ""
+    return _compact_text(_with_names(head, jobs), _MAX_ACTIVITY_LEN - len(tail)) + tail
+
+
+def _current_work(task: Any) -> tuple[str, list[BackgroundTask], float | None]:
+    """What the task does, the work running beside that, and the monotonic start of a
+    command or subagent it waits for (None: the activity is a step of the turn)."""
+    runner = task.runner
+    note = _compact_text(task.status_note or "", _MAX_ACTIVITY_LEN)
+    if task.status == "needs_input":
+        return f"⏳ {note or 'waiting for your answer'}", [], None
+
+    work = runner.background_tasks()
+    has_agent = any(t.kind == "agent" for t in work)
+    # A command whose tool call has not returned is the current step, or a step of a subagent
+    steps = [t for t in work if t.foreground and t.kind != "agent"]
+    beside = [t for t in work if t.kind == "agent" or not t.foreground]
+    # When the main turn and the last background work ended (only meaningful for a deferred task)
+    all_over = max(runner.bg_tasks_last_cleared_at, task.deferred_done_since)
+
+    if runner.is_processing:
+        activity = _tool_in_flight(task)
+        # After the main turn, a turn without new steps only wraps up, and next to a subagent
+        # the steps may be the subagent's: then the background work says more than "thinking"
+        wraps_up = task.deferred_task_done and (has_agent or task.activity_since <= all_over)
+        if not activity and not wraps_up and not any(t.foreground for t in work):
+            activity = note or "thinking…"
+        if activity and (has_agent or len(steps) < 2):
+            return activity, beside, None
+
+    # Between turns, or the turn itself waits for subagents or for several commands
+    shown = beside if has_agent else work
+    if shown:
+        return _work_text(shown), [], min(t.started_at for t in shown)
+    if task.deferred_task_done:
+        text = f"finishing up — {note}" if note else "finishing up"
+        return _compact_text(text, _MAX_ACTIVITY_LEN), [], all_over or None
+    return "", [], None
+
+
+def _task_activity_text(
+    task: Any,
+    *,
+    now: float | None = None,
+    now_mono: float | None = None,
+    turn_started: float = 0.0,
+) -> str:
+    """`activity (time; work beside it)`, or "" for an idle task.
+
+    The time is how long the task has been doing what the text says, not the age of the turn.
+    """
+    activity, beside, since = _current_work(task)
+    if not activity:
+        return ""
+    mono = time.monotonic() if now_mono is None else now_mono
+    if since is not None:
+        seconds = mono - since
+    else:  # turns that Claude starts itself report no first step, so the turn's age is the limit
+        turn_age = (time.time() if now is None else now) - (turn_started or task.turn_started or task.last_activity)
+        seconds = min(turn_age, mono - task.activity_since)
+    details = format_elapsed(seconds)
+    if beside:
+        details += f"; {_work_text(beside)}"
+    return f"{activity} ({details})"
+
+
+def fit_message(lines: list[str]) -> str:
+    """Join lines; those that do not fit into one message become `… and N more`."""
+    length = 0
+    for idx, line in enumerate(lines):
+        length += len(line) + 1
+        if length > _MAX_MESSAGE_LEN - 40:
+            return "\n".join([*lines[:idx], f"… and {len(lines) - idx} more"])
+    return "\n".join(lines)
 
 
 def build_status_message(
     tasks: list[Any],
     *,
     now: float | None = None,
+    now_mono: float | None = None,
     started_fallback: dict[tuple[int, int], float] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup, tuple[tuple[tuple[str, str], ...], ...]]:
     """Render compact status text, inline stop keyboard, and a comparable markup signature."""
-    now_ts = time.time() if now is None else now
-    header = f"⚙️ Background: {len(tasks)}"
-    lines: list[str] = [header]
-
-    for idx, task in enumerate(tasks):
+    lines: list[str] = [f"⚙️ Background: {len(tasks)}"]
+    for task in tasks:
         tid = int(task.thread_id)
-        cid = int(task.chat_id)
         title = _compact_text(task.title or f"Task {tid}", _MAX_TITLE_LEN)
-        activity = _task_activity_text(task)
-        started = float(getattr(task, "turn_started", 0.0) or 0.0)
-        if started <= 0.0 and started_fallback is not None:
-            started = started_fallback.get((cid, tid), 0.0)
-        if started <= 0.0:
-            started = float(getattr(task, "last_activity", now_ts) or now_ts)
-        elapsed = format_elapsed(now_ts - started)
-        act_part = f" — {activity}" if activity else ""
-        line = f"• {title}{act_part} ({elapsed})"
-
-        projected = "\n".join(lines + [line])
-        if len(projected) > _MAX_MESSAGE_LEN - 40:
-            remaining = len(tasks) - idx
-            lines.append(f"… and {remaining} more")
-            break
-        lines.append(line)
-
-    text = "\n".join(lines)
-    if len(text) > _MAX_MESSAGE_LEN:
-        text = text[: _MAX_MESSAGE_LEN - 1].rstrip() + "…"
+        started = task.turn_started or (started_fallback or {}).get((int(task.chat_id), tid), 0.0)
+        activity = _task_activity_text(task, now=now, now_mono=now_mono, turn_started=started)
+        lines.append(f"• {title} — {activity}" if activity else f"• {title}")
+    text = fit_message(lines)
 
     rows: list[list[InlineKeyboardButton]] = []
     if len(tasks) == 1:
@@ -483,7 +552,7 @@ class BgStatusIndicator:
                 return
 
             text, markup, sig = build_status_message(
-                active, now=now_wall, started_fallback=self._started_fallback
+                active, now=now_wall, now_mono=now_mono, started_fallback=self._started_fallback
             )
 
             # Create status message once when none exists
