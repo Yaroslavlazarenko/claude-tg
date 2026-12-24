@@ -1,16 +1,22 @@
 """Telegram bot setup and session lookup; behaviour lives in the bot_* mixins."""
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import signal
 import time
+import traceback
 from pathlib import Path
+from urllib.parse import quote
 
 from telegram import Update
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     TypeHandler,
     filters,
@@ -22,7 +28,7 @@ from .bot_callbacks import CallbacksMixin
 from .bot_commands import CommandsMixin
 from .bot_maintenance import MaintenanceMixin
 from .bot_messages import MessagesMixin
-from .bot_restart import RestartResumeMixin
+from .bot_restart import RestartResumeMixin, _end_tasks
 from .bot_state import StateMixin
 from .bot_tasks import TasksMixin
 from .bot_turns import TurnsMixin
@@ -35,6 +41,7 @@ from .review import ReviewHandler
 from .runner import ClaudeRunner
 from .session import _HEADLESS_TASK_ID_BASE, _ChatSession
 from .stream import TelegramStream
+from .tg_send import with_retry
 
 def _resolve_turn_state_path(work_dir: str) -> Path:
     """Resolve turn-state JSON path: env override, writable /run/claude-tg, else {work_dir}/data/turn.json."""
@@ -51,6 +58,17 @@ def _resolve_turn_state_path(work_dir: str) -> Path:
 TURN_STATE_PATH = _resolve_turn_state_path(os.environ.get("CLAUDE_WORK_DIR", os.getcwd()))
 
 logger = logging.getLogger(__name__)
+
+_NOTICE_WAIT = 5.0  # seconds a turn waits for the notice about a new session
+_ERROR_REPLY_INTERVAL = 60.0
+
+
+def _format_seconds(seconds: float) -> str:
+    """86400 → "24 h", 5400 → "90 min", 90 → "90 s"."""
+    for size, unit in ((3600, "h"), (60, "min")):
+        if seconds >= size and seconds % size == 0:
+            return f"{seconds / size:.0f} {unit}"
+    return f"{seconds:g} s"
 
 
 class ClaudeTelegramBot(
@@ -74,13 +92,14 @@ class ClaudeTelegramBot(
         self.conversation_log = ConversationLog(config.work_dir)
         self.outbox = Outbox(Path(config.work_dir) / "data" / "outbox.json")
         self._app: Application | None = None
-        self._background: list[asyncio.Task] = []
+        self._background: set[asyncio.Task] = set()
         self._orphan_watcher: asyncio.Task | None = None
         self._claude_updater_task: asyncio.Task | None = None
         self._stale_session_watcher: asyncio.Task | None = None
         self._bg_status_watcher: asyncio.Task | None = None
         self._restart_resume_task: asyncio.Task | None = None
         self._shutting_down: bool = False
+        self._error_replies: dict[int, float] = {}  # chat_id → when it was last told about an error
         self._bot_username: str = ""
         self._bot_id: int | None = None
         self._has_topics_enabled: bool | None = None
@@ -122,17 +141,14 @@ class ClaudeTelegramBot(
         )
 
     def _start_background(self, coro, name: str) -> asyncio.Task:
-        """Start a background loop that is cancelled on shutdown."""
+        """Start a background loop or job that is cancelled on shutdown."""
         task = asyncio.create_task(coro, name=name)
-        self._background.append(task)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
         return task
 
     async def _stop_background(self) -> None:
-        tasks = [t for t in self._background if not t.done() and t is not asyncio.current_task()]
-        self._background.clear()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _end_tasks(self._background)
 
     def _main_chat_is_processing(self) -> bool:
         main = self._chats.get(self.config.chat_id)
@@ -271,6 +287,36 @@ class ClaudeTelegramBot(
             items.extend(chat.buffer_docs)
         return items
 
+    @staticmethod
+    def _media_owner(chat: _ChatSession) -> tuple[int, int | None]:
+        """Key under which MediaHandler files the uploads of a session."""
+        return chat.chat_id, chat.thread_id
+
+    def _forget_session(self, chat: _ChatSession, keep: list[str] | None = None) -> None:
+        """Let the next turn start a new Claude session. The old process must be stopped already."""
+        chat.runner.clear_session()
+        # Keep files that just arrived for the upcoming turn — wiping them
+        # before the new session reads them is the file-loss bug.
+        self.media.cleanup(keep=self._all_buffered_media(keep=keep), owner=self._media_owner(chat))
+        chat.session_cost = 0.0
+        chat.pending_injections = 0
+        chat.reset_deferred_done()
+
+    async def _announce_new_session(self, chat: _ChatSession) -> None:
+        text = (
+            f"🆕 No messages for more than {_format_seconds(self.config.session_timeout)}, so I started "
+            "a new session. Earlier messages are still in the chat history."
+        )
+        kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
+        try:
+            await with_retry(
+                lambda: self._app.bot.send_message(chat.chat_id, text, disable_notification=True, **kwargs),
+                what="new session notice",
+            )
+            self.conversation_log.log_direct(text, chat_id=chat.chat_id)
+        except Exception as e:
+            logger.warning("Could not announce the new session (chat=%s): %s", chat.chat_id, e)
+
     async def _check_session_timeout(self, chat: _ChatSession | None = None, keep: list[str] | None = None):
         """Auto-reset session if inactive too long.
 
@@ -283,15 +329,14 @@ class ClaudeTelegramBot(
             chat.runner.session_id
             and time.time() - chat.last_activity > self.config.session_timeout
         ):
-            logger.info("Session timed out for chat %s, resetting", chat.chat_id)
+            logger.info("Session timed out for chat %s (thread=%s), resetting", chat.chat_id, chat.thread_id)
+            notice = None
+            if self._app and (chat.has_topic or not chat.is_task):
+                notice = self._start_background(self._announce_new_session(chat), "new-session-notice")
             await chat.runner.stop()
-            chat.runner.clear_session()
-            # Keep files that just arrived for the upcoming turn — wiping them
-            # before the new session reads them is the file-loss bug.
-            self.media.cleanup(keep=self._all_buffered_media(keep=keep))
-            chat.session_cost = 0.0
-            chat.pending_injections = 0
-            chat.reset_deferred_done()
+            self._forget_session(chat, keep)
+            if notice:  # it belongs above the answer, but the answer matters more
+                await asyncio.wait({notice}, timeout=_NOTICE_WAIT)
 
     def _touch_activity(self, chat: _ChatSession | None = None):
         chat = chat or self._primary_chat
@@ -361,6 +406,73 @@ class ClaudeTelegramBot(
             lines.append(f"{p} {e.get('text', '')}")
         return "[Messages sent to TG since your last response]\n" + "\n".join(lines)
 
+    # --- Errors ---
+
+    def _redact(self, text: str) -> str:
+        """Hide the bot token: every Telegram URL contains it, and errors may quote the URL."""
+        token = self.config.bot_token
+        for secret in (token, quote(token)):
+            if secret:
+                text = text.replace(secret, "<token>")
+        return text
+
+    async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Log what a handler or the polling raised, and tell the user if a message got lost by it."""
+        error = context.error
+        short = self._redact(f"{type(error).__name__}: {error}")
+        if update is None and isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+            logger.warning("Telegram polling failed, will retry: %s", short)
+            return
+        trace = "".join(traceback.format_exception(error))
+        logger.error("Unhandled error, update=%s\n%s", getattr(update, "update_id", None), self._redact(trace))
+
+        if not isinstance(update, Update) or not self._is_authorized(update):
+            return
+        chat_id = update.effective_chat.id
+        now = time.monotonic()
+        if now - self._error_replies.get(chat_id, -_ERROR_REPLY_INTERVAL) < _ERROR_REPLY_INTERVAL:
+            return
+        self._error_replies[chat_id] = now
+        thread_id = _extract_thread_id(update.effective_message, chat_id)
+        kwargs = {"message_thread_id": thread_id} if thread_id else {}
+        # In the background: Telegram may be what failed, and the next update waits for this handler
+        self._start_background(
+            self._send_error_reply(
+                context.bot, chat_id, f"⚠️ Something went wrong while handling that: {short[:300]}", kwargs
+            ),
+            "error-reply",
+        )
+
+    async def _send_error_reply(self, bot, chat_id: int, text: str, kwargs: dict) -> None:
+        try:
+            await bot.send_message(chat_id, text, **kwargs)
+        except Exception as e:
+            logger.warning("Could not report an error to chat %s: %s", chat_id, self._redact(str(e)))
+
+    # --- Shutdown ---
+
+    def _on_stop_signal(self, app: Application) -> None:
+        """SIGTERM or Ctrl+C: end the sessions first, then let PTB stop.
+
+        systemd sends the signal to Claude at the same moment. PTB alone would reach _post_stop
+        only after a last request to Telegram, and until then the running turn would fail with
+        an error and not be continued after the restart.
+        """
+        if self._shutting_down or not app.running:
+            raise SystemExit  # what PTB does with a signal
+        self._shutting_down = True
+        self._start_background(self._stop_app(app), "stop")
+
+    async def _stop_app(self, app: Application) -> None:
+        # Both at once: a message fetched from now on would not be answered any more
+        results = await asyncio.gather(
+            self._end_sessions(bot=app.bot), app.updater.stop(), return_exceptions=True
+        )
+        for error in results:
+            if isinstance(error, BaseException):
+                logger.error("Error while stopping: %s", self._redact(repr(error)))
+        app.stop_running()
+
     # --- App setup ---
 
     def build_app(self) -> Application:
@@ -407,23 +519,21 @@ class ClaudeTelegramBot(
             )
             if self.config.claude_update_interval > 0:
                 self._claude_updater_task = self._start_background(self._watch_claude_updates(), "sdk-updates")
-
-        async def _cancel_bg_status_watcher():
-            if self._bg_status_watcher and not self._bg_status_watcher.done():
-                self._bg_status_watcher.cancel()
-                try:
-                    await self._bg_status_watcher
-                except asyncio.CancelledError:
-                    pass
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError, RuntimeError):  # Windows, or not the main thread
+                    asyncio.get_running_loop().add_signal_handler(sig, self._on_stop_signal, app)
 
         async def _post_stop(app: Application):
-            await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=True)
-            await _cancel_bg_status_watcher()
+            await self._end_sessions(bot=app.bot)  # Telegram can still be reached here
+            await self._stop_background()
             await self._bg_status.cleanup_message(bot=app.bot, timeout=3.0)
 
         async def _post_shutdown(app: Application):
-            await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=False)
+            # Again, because PTB skips _post_stop if the bot fails while it starts
+            await self._end_sessions()
             await self._stop_background()
+            # The event loop is closed next: whatever is left would be reported as destroyed
+            await _end_tasks(asyncio.all_tasks())
 
         app = (
             Application.builder()
@@ -438,28 +548,36 @@ class ClaudeTelegramBot(
             .build()
         )
 
+        app.add_error_handler(self._on_error)
+
+        # By default PTB passes edited messages to handlers as well, with update.message = None
+        new = filters.UpdateType.MESSAGE
+
+        def on_command(name: str, callback):
+            app.add_handler(CommandHandler(name, callback, filters=new))
+
+        def on_message(kind: filters.BaseFilter, callback):
+            app.add_handler(MessageHandler(new & kind, callback))
+
         # Commands
-        app.add_handler(CommandHandler("clear", self.cmd_clear))
-        app.add_handler(CommandHandler("compact", self.cmd_compact))
-        app.add_handler(CommandHandler("cost", self.cmd_cost))
-        app.add_handler(CommandHandler("cancel", self.cmd_cancel))
-        app.add_handler(CommandHandler("model", self.cmd_model))
-        app.add_handler(CommandHandler("effort", self.cmd_effort))
-        app.add_handler(CommandHandler("restart", self.cmd_restart))
-        app.add_handler(CommandHandler("tasks", self.cmd_tasks))
-        app.add_handler(CommandHandler("tools", self.cmd_tools))
-        app.add_handler(CommandHandler("sa", self.cmd_sa))
+        on_command("clear", self.cmd_clear)
+        on_command("compact", self.cmd_compact)
+        on_command("cost", self.cmd_cost)
+        on_command("cancel", self.cmd_cancel)
+        on_command("model", self.cmd_model)
+        on_command("effort", self.cmd_effort)
+        on_command("restart", self.cmd_restart)
+        on_command("tasks", self.cmd_tasks)
+        on_command("tools", self.cmd_tools)
+        on_command("sa", self.cmd_sa)
 
         # Custom commands (auto-discovered from {work_dir}/commands/)
         for name in self._custom_commands:
-            app.add_handler(CommandHandler(name, self._handle_custom_command))
+            on_command(name, self._handle_custom_command)
 
         # Review
-        app.add_handler(CommandHandler("review", self.review.cmd_review))
-        app.add_handler(MessageHandler(
-            filters.Regex(r"^/review_\S+"),
-            self.review.cmd_review_item,
-        ))
+        on_command("review", self.review.cmd_review)
+        on_message(filters.Regex(r"^/review_\S+"), self.review.cmd_review_item)
         app.add_handler(CallbackQueryHandler(self.review.handle_callback, pattern=r"^rv:"))
 
         # Callbacks
@@ -479,33 +597,23 @@ class ClaudeTelegramBot(
         app.add_handler(TypeHandler(Update, self.handle_stop_generation), group=1)
 
         # Forum topic status updates (manual close/reopen in Telegram)
-        app.add_handler(
-            MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CLOSED, self.handle_forum_topic_closed)
-        )
-        app.add_handler(
-            MessageHandler(filters.StatusUpdate.FORUM_TOPIC_REOPENED, self.handle_forum_topic_reopened)
-        )
+        on_message(filters.StatusUpdate.FORUM_TOPIC_CLOSED, self.handle_forum_topic_closed)
+        on_message(filters.StatusUpdate.FORUM_TOPIC_REOPENED, self.handle_forum_topic_reopened)
 
         # Messages (order matters: specific types before catch-all text)
-        app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo))
-        app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
-        app.add_handler(MessageHandler(filters.AUDIO, self.handle_audio))
-        app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
-        app.add_handler(
-            MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text)
-        )
+        on_message(filters.PHOTO, self.handle_photo)
+        on_message(filters.Document.ALL, self.handle_document)
+        on_message(filters.AUDIO, self.handle_audio)
+        on_message(filters.VOICE, self.handle_voice)
+        on_message(filters.TEXT & ~filters.COMMAND, self.handle_text)
         # Bot API 10.3 rich_message (PTB 22.x stores it in message.api_kwargs,
         # leaving message.text=None — e.g. when forwarding a reply from another bot)
-        app.add_handler(
-            MessageHandler(_RichMessageFilter(), self.handle_rich_message)
-        )
+        on_message(_RichMessageFilter(), self.handle_rich_message)
         # Unknown slash commands (not ours) are forwarded to Claude as is.
         # Registered AFTER our CommandHandlers, so they still catch /clear, /review
         # and the rest, while /goal, /code-review, /loop, /schedule and any other
         # Claude Code command reaches the session (Claude Code expands it itself).
-        app.add_handler(
-            MessageHandler(filters.COMMAND, self.handle_text)
-        )
+        on_message(filters.COMMAND, self.handle_text)
         # Catch-all for video / animation / sticker / poll / etc.
         # Registered last so the specific handlers above win.
         other_types = (
@@ -513,7 +621,10 @@ class ClaudeTelegramBot(
             | filters.POLL | filters.VIDEO_NOTE
             | filters.LOCATION | filters.CONTACT
         )
-        app.add_handler(MessageHandler(other_types, self.handle_other))
+        on_message(other_types, self.handle_other)
+
+        # Edits only correct what Claude reads, they never run a command
+        app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, self.handle_edited_message))
 
         return app
 

@@ -19,13 +19,22 @@ class CommandsMixin:
         chat = self._chat_for_update(update)
         if not chat:
             return
+        stream = await self._interrupt_turn(chat) if chat.runner.is_processing else None
         await chat.runner.stop()
-        chat.runner.clear_session()
-        self.media.cleanup(keep=self._all_buffered_media())
-        chat.session_cost = 0.0
-        chat.pending_injections = 0
-        chat.reset_deferred_done()
+        self._forget_session(chat)
+        if stream:
+            await stream.finalize(cancelled=True)
         await update.message.reply_text("🆕 Session cleared.")
+
+    @staticmethod
+    async def _interrupt_turn(chat):
+        """Stop the running turn. Returns its stream, for the caller to close as cancelled."""
+        if not chat.runner.process_alive and chat.debounce_task:
+            chat.debounce_task.cancel()  # Claude is still starting: there is nothing to interrupt yet
+        await chat.runner.cancel()
+        chat.reset_deferred_done()
+        stream, chat.stream = chat.stream, None
+        return stream
 
     async def cmd_compact(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -35,7 +44,7 @@ class CommandsMixin:
             await update.message.reply_text("⚠️ Claude is busy. Use /cancel first.")
             return
         chat.buffer.append("/compact")
-        await self._process_buffer(context, chat)
+        await self._process_now(context, chat)
 
     async def cmd_cost(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -52,11 +61,8 @@ class CommandsMixin:
         if not chat.runner.is_processing:
             await update.message.reply_text("Nothing running.")
             return
-        await chat.runner.cancel()
-        chat.reset_deferred_done()
-        if chat.stream:
-            await chat.stream.finalize(cancelled=True)
-            chat.stream = None
+        if stream := await self._interrupt_turn(chat):
+            await stream.finalize(cancelled=True)
         await update.message.reply_text("🛑 Cancelled.")
 
     async def cmd_sa(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -88,11 +94,8 @@ class CommandsMixin:
         chat.runner.model = context.args[0]
         # Stop process so next run() starts with the new model
         if chat.runner.is_processing:
-            await chat.runner.cancel()
-            chat.reset_deferred_done()
-            if chat.stream:
-                await chat.stream.finalize(cancelled=True)
-                chat.stream = None
+            if stream := await self._interrupt_turn(chat):
+                await stream.finalize(cancelled=True)
         elif chat.runner.process_alive:
             await chat.runner.stop()
             chat.reset_deferred_done()
@@ -156,11 +159,8 @@ class CommandsMixin:
             return
         # Stop process so next run() starts with the new effort
         if chat.runner.is_processing:
-            await chat.runner.cancel()
-            chat.reset_deferred_done()
-            if chat.stream:
-                await chat.stream.finalize(cancelled=True)
-                chat.stream = None
+            if stream := await self._interrupt_turn(chat):
+                await stream.finalize(cancelled=True)
         elif chat.runner.process_alive:
             await chat.runner.stop()
             chat.reset_deferred_done()
@@ -170,18 +170,14 @@ class CommandsMixin:
         chat = self._chat_for_update(update)
         if not chat:
             return
-        await self._save_and_mark_restarting_sessions(
-            bot=getattr(context, "bot", None), edit_messages=True
-        )
-        await self._bg_status.cleanup_message(bot=getattr(context, "bot", None), timeout=2.0)
-        for c in list(self._all_sessions()):
-            c.reset_deferred_done()
-            if c.runner.is_processing:
-                await c.runner.cancel()
-                c.stream = None
-            elif c.runner.process_alive:
-                await c.runner.stop()
-        await update.message.reply_text("🔄 Restarting bot...")
+        bot = getattr(context, "bot", None)
+        await self._end_sessions(bot=bot)
+        await self._stop_background()
+        await self._bg_status.cleanup_message(bot=bot, timeout=2.0)
+        try:
+            await asyncio.wait_for(update.message.reply_text("🔄 Restarting bot..."), timeout=5.0)
+        except Exception as e:  # everything is stopped by now, there is no way back
+            logger.warning("Could not announce the restart: %r", e)
         os.environ["_CLAUDE_TG_RESTARTED"] = "1"
         os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = str(chat.chat_id)
         if chat.thread_id:
