@@ -127,7 +127,7 @@ class TestSendTelegramFile:
 
 
 class TestThreadIdAndChatIdPropagation:
-    def test_send_telegram_message_passes_thread_id(self):
+    def test_send_telegram_message_passes_thread_id(self, tmp_path):
         from claude_tg.mcp_server import send_telegram_message
 
         mock_bot = MagicMock()
@@ -136,7 +136,12 @@ class TestThreadIdAndChatIdPropagation:
         mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
         mock_bot.__aexit__ = AsyncMock(return_value=False)
 
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "55"}
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "-100123",
+            "TELEGRAM_THREAD_ID": "55",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
         with patch.dict(os.environ, env, clear=False), \
              patch("telegram.Bot", return_value=mock_bot):
             res = asyncio.run(send_telegram_message("hello topic"))
@@ -156,7 +161,12 @@ class TestThreadIdAndChatIdPropagation:
         mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
         mock_bot.__aexit__ = AsyncMock(return_value=False)
 
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123", "TELEGRAM_THREAD_ID": "77"}
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "-100123",
+            "TELEGRAM_THREAD_ID": "77",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
         with patch.dict(os.environ, env, clear=False), \
              patch("telegram.Bot", return_value=mock_bot):
             res = asyncio.run(send_telegram_widget(str(html_file)))

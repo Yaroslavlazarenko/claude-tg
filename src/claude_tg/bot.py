@@ -27,7 +27,14 @@ from telegram.ext import (
 
 from .config import Config
 from .runner import ClaudeRunner, EventType
-from .stream import TelegramStream
+from .stream import (
+    TelegramStream,
+    TOOL_MODES,
+    TOOL_MODE_DESCRIPTIONS,
+    normalize_tool_mode,
+    next_tool_mode,
+    tool_mode_button_label,
+)
 from .media import MediaHandler
 from .formatter import format_tool_call, format_tool_result
 from .subagent_stream import SubagentStreamer
@@ -67,6 +74,7 @@ class _LazyStream:
         self._factory = factory
         self._real: TelegramStream | None = None
         self._tool_lines: list[str] = []
+        self._tool_mode_override: tuple[str, object] | None = None
         # SubagentStreamer и silence-watchdog в _stream_turn ходят в stream.bot
         # / stream.chat_id напрямую — им сообщение-плейсхолдер не нужно.
         self.bot = bot
@@ -79,10 +87,22 @@ class _LazyStream:
     async def _materialize(self):
         if self._real is None:
             self._real = self._factory()
+            if self._tool_mode_override is not None:
+                mode, markup = self._tool_mode_override
+                self._real.tool_mode = normalize_tool_mode(mode)
+                self._real.chain.tool_mode = self._real.tool_mode
+                if markup is not None:
+                    self._real.reply_markup = markup
             await self._real.start()
             for line in self._tool_lines[-self._TOOL_REPLAY_LIMIT:]:
                 await self._real.push_tool_call(line)
             self._tool_lines.clear()
+
+    async def set_tool_mode(self, mode: str, reply_markup=None):
+        if self._real is not None:
+            await self._real.set_tool_mode(mode, reply_markup=reply_markup)
+        else:
+            self._tool_mode_override = (mode, reply_markup)
 
     async def push_text(self, text: str):
         if self._real is None and not text.strip():
@@ -390,6 +410,8 @@ class ClaudeTelegramBot:
         self._tasks: dict[tuple[int, int], _ChatSession] = {}
         self._tasks_state_path = Path(config.work_dir) / "data" / "tasks.json"
         self._restart_resume_path = Path(config.work_dir) / "data" / "restart_resume.json"
+        self._ui_prefs_path = Path(config.work_dir) / "data" / "ui_prefs.json"
+        self._ui_prefs: dict[str, dict] = self._load_ui_prefs()
         for cid in config.get_allowed_chat_ids():
             self._chats[cid] = _ChatSession(cid, config)
         self._load_tasks_state()
@@ -412,6 +434,77 @@ class ClaudeTelegramBot:
         self._asking_queue_dir = Path(config.work_dir) / "data" / "asking_queue"
         self._asking_queue_dir.mkdir(parents=True, exist_ok=True)
         self._turn_state_path = _resolve_turn_state_path(config.work_dir)
+
+    def _load_ui_prefs(self) -> dict[str, dict]:
+        if not self._ui_prefs_path.is_file():
+            return {}
+        try:
+            data = json.loads(self._ui_prefs_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning("Failed to load UI prefs from %s: %s", self._ui_prefs_path, e)
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_ui_prefs(self) -> None:
+        try:
+            self._ui_prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._ui_prefs_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._ui_prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._ui_prefs_path)
+        except Exception as e:
+            logger.warning("Failed to save UI prefs to %s: %s", self._ui_prefs_path, e)
+
+    def get_tool_mode(self, chat_id: int) -> str:
+        """Return effective tool display mode for chat_id ('compact', 'full', or 'off')."""
+        entry = self._ui_prefs.get(str(chat_id))
+        if isinstance(entry, dict):
+            raw = (entry.get("tool_mode") or "").strip().lower()
+            if raw in TOOL_MODES:
+                return raw
+        return normalize_tool_mode(getattr(self.config, "tool_mode", "compact"))
+
+    def set_tool_mode(self, chat_id: int, mode: str) -> str:
+        """Persist tool display mode for chat_id and return the normalized mode."""
+        normalized = normalize_tool_mode(mode)
+        key = str(chat_id)
+        entry = self._ui_prefs.get(key)
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["tool_mode"] = normalized
+        self._ui_prefs[key] = entry
+        self._save_ui_prefs()
+        return normalized
+
+    def _stream_keyboard(self, chat_id: int) -> InlineKeyboardMarkup:
+        mode = self.get_tool_mode(chat_id)
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🛑 Cancel", callback_data="claude_cancel"),
+                    InlineKeyboardButton(
+                        tool_mode_button_label(mode),
+                        callback_data=f"tools:toggle:{chat_id}",
+                    ),
+                ]
+            ]
+        )
+
+    @staticmethod
+    def _tools_selector_text(mode: str) -> str:
+        norm = normalize_tool_mode(mode)
+        desc = TOOL_MODE_DESCRIPTIONS[norm]
+        return f"🛠 Режим вывода тулов: {norm} — {desc}\n\nВыбери режим или используй /tools [compact|full|off]"
+
+    @staticmethod
+    def _tools_selector_keyboard(current_mode: str) -> InlineKeyboardMarkup:
+        cur = normalize_tool_mode(current_mode)
+        buttons = []
+        for mode in TOOL_MODES:
+            label = tool_mode_button_label(mode)
+            if mode == cur:
+                label = f"✓ {label}"
+            buttons.append(InlineKeyboardButton(label, callback_data=f"tools:set:{mode}"))
+        return InlineKeyboardMarkup([buttons])
 
     def _load_tasks_state(self) -> None:
         if not self._tasks_state_path.is_file():
@@ -1064,6 +1157,33 @@ class ClaudeTelegramBot:
             await chat.runner.stop()
         await update.message.reply_text(f"Model set to: {chat.runner.model}")
 
+    async def cmd_tools(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show or set tool call output mode (compact / full / off)."""
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+        chat_id = chat.chat_id
+        if not context.args:
+            mode = self.get_tool_mode(chat_id)
+            await update.message.reply_text(
+                self._tools_selector_text(mode),
+                reply_markup=self._tools_selector_keyboard(mode),
+            )
+            return
+        arg = context.args[0].strip().lower()
+        if arg not in TOOL_MODES:
+            await update.message.reply_text(
+                f"Неизвестный режим '{arg}'. Доступно: /tools [compact|full|off]"
+            )
+            return
+        mode = self.set_tool_mode(chat_id, arg)
+        if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
+            await chat.stream.set_tool_mode(mode, reply_markup=self._stream_keyboard(chat_id))
+        await update.message.reply_text(
+            self._tools_selector_text(mode),
+            reply_markup=self._tools_selector_keyboard(mode),
+        )
+
     async def cmd_effort(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Set reasoning effort for the headless claude session."""
         chat = self._chat_for_update(update)
@@ -1216,6 +1336,53 @@ class ClaudeTelegramBot:
             if chat.stream:
                 await chat.stream.finalize(cancelled=True)
                 chat.stream = None
+
+    async def handle_tools_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle inline buttons for toggling or choosing tool output mode."""
+        query = update.callback_query
+        chat_id = query.message.chat_id if query.message else query.from_user.id
+        if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
+            await query.answer()
+            return
+        thread_id = _extract_thread_id(query.message, chat_id)
+        data = query.data or ""
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "toggle":
+            if len(parts) > 2:
+                try:
+                    chat_id = int(parts[2])
+                except ValueError:
+                    pass
+            chat = self._get_chat(chat_id, thread_id=thread_id)
+            new_mode = next_tool_mode(self.get_tool_mode(chat_id))
+            self.set_tool_mode(chat_id, new_mode)
+            if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
+                await chat.stream.set_tool_mode(new_mode, reply_markup=self._stream_keyboard(chat_id))
+            await query.answer(f"Тулы: {TOOL_MODE_DESCRIPTIONS[new_mode]}")
+            return
+
+        if action == "set" and len(parts) > 2:
+            target = parts[2].strip().lower()
+            if target not in TOOL_MODES:
+                await query.answer("Неизвестный режим")
+                return
+            chat = self._get_chat(chat_id, thread_id=thread_id)
+            mode = self.set_tool_mode(chat_id, target)
+            if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
+                await chat.stream.set_tool_mode(mode, reply_markup=self._stream_keyboard(chat_id))
+            try:
+                await query.edit_message_text(
+                    self._tools_selector_text(mode),
+                    reply_markup=self._tools_selector_keyboard(mode),
+                )
+            except Exception:
+                pass
+            await query.answer(f"Тулы: {TOOL_MODE_DESCRIPTIONS[mode]}")
+            return
+
+        await query.answer()
 
     async def handle_stop_generation(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Native stop button on a streamed draft (Bot API 10.4).
@@ -1772,15 +1939,15 @@ class ClaudeTelegramBot:
     def _new_stream(
         self, context, chat_id: int | None = None, thread_id: int | None = None
     ) -> TelegramStream:
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🛑 Cancel", callback_data="claude_cancel")]]
-        )
+        cid = chat_id if chat_id is not None else self.config.chat_id
+        mode = self.get_tool_mode(cid)
         return TelegramStream(
             bot=context.bot,
-            chat_id=chat_id if chat_id is not None else self.config.chat_id,
+            chat_id=cid,
             update_interval=self.config.update_interval,
-            reply_markup=keyboard,
+            reply_markup=self._stream_keyboard(cid),
             message_thread_id=thread_id,
+            tool_mode=mode,
         )
 
     async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):
@@ -2628,6 +2795,7 @@ class ClaudeTelegramBot:
                 ("model", "Сменить модель"),
                 ("restart", "Перезапуск"),
                 ("tasks", "Активные задачи (топики)"),
+                ("tools", "Вывод тулов (compact/full/off)"),
                 ("review", "Ревью контента"),
                 ("sa", "Субагент по вопросу (параллельно)"),
             ]
@@ -2673,6 +2841,7 @@ class ClaudeTelegramBot:
         app.add_handler(CommandHandler("effort", self.cmd_effort))
         app.add_handler(CommandHandler("restart", self.cmd_restart))
         app.add_handler(CommandHandler("tasks", self.cmd_tasks))
+        app.add_handler(CommandHandler("tools", self.cmd_tools))
         app.add_handler(CommandHandler("sa", self.cmd_sa))
 
         # Custom commands (auto-discovered from {work_dir}/commands/)
@@ -2693,6 +2862,9 @@ class ClaudeTelegramBot:
         )
         app.add_handler(
             CallbackQueryHandler(self.handle_cancel_callback, pattern=r"^claude_cancel(:\d+)?$")
+        )
+        app.add_handler(
+            CallbackQueryHandler(self.handle_tools_callback, pattern=r"^tools:")
         )
         # Stop button on a native draft — unknown to PTB, comes in api_kwargs
         app.add_handler(TypeHandler(Update, self.handle_stop_generation), group=1)

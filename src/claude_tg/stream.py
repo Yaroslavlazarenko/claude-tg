@@ -28,44 +28,141 @@ DRAFT_ENABLED = RICH_ENABLED and os.environ.get("CLAUDE_TG_DRAFT", "1") != "0"
 DRAFT_KEEPALIVE = 20.0
 THINKING_TAG = "<tg-thinking>Thinking...</tg-thinking>"
 
+TOOL_MODES = ("compact", "full", "off")
+_TOOL_MODE_LABELS = {
+    "compact": "🔽 Тулы: компакт",
+    "full": "🔼 Тулы: все",
+    "off": "🙈 Тулы: скрыть",
+}
+TOOL_MODE_DESCRIPTIONS = {
+    "compact": "компакт (счётчик + последний тул)",
+    "full": "все (полный список тулов)",
+    "off": "скрыть (без строк тулов)",
+}
+
+
+def normalize_tool_mode(value: str | None) -> str:
+    """Return a valid tool display mode ('compact', 'full', or 'off')."""
+    v = (value or "").strip().lower()
+    return v if v in TOOL_MODES else "compact"
+
+
+def next_tool_mode(current: str) -> str:
+    """Cycle compact -> full -> off -> compact."""
+    cur = normalize_tool_mode(current)
+    return TOOL_MODES[(TOOL_MODES.index(cur) + 1) % len(TOOL_MODES)]
+
+
+def tool_mode_button_label(mode: str) -> str:
+    """Return inline button label for the given tool mode."""
+    return _TOOL_MODE_LABELS[normalize_tool_mode(mode)]
+
+
+def format_compact_tools(tools: list[str]) -> str:
+    """Format a run of tool calls into a single compact progress line."""
+    count = len(tools)
+    noun = "tool" if count == 1 else "tools"
+    last = tools[-1].strip()
+    return f"🛠 {count} {noun} · last: {last}"
+
 
 class MessageChain:
-    """Buffer text and manage splitting across Telegram messages."""
+    """Buffer text and tool calls, rendering according to tool_mode."""
 
-    def __init__(self, max_length: int = 3800):
+    def __init__(self, max_length: int = 3800, tool_mode: str = "compact"):
         self.max_length = max_length
+        self.tool_mode = normalize_tool_mode(tool_mode)
         self._chunks: list[str] = []
-        self._current: str = ""
+        self._segments: list[tuple[str, str]] = []
         self._footer: str = ""
+
+    def _render_segments(self, tool_mode: str | None = None) -> str:
+        mode = normalize_tool_mode(tool_mode if tool_mode is not None else self.tool_mode)
+        out = ""
+        tool_run: list[str] = []
+
+        def _flush_tools():
+            nonlocal out
+            if not tool_run:
+                return
+            if mode == "full":
+                if out and not out.endswith("\n"):
+                    out += "\n"
+                for line in tool_run:
+                    out += line + "\n"
+            elif mode == "compact":
+                if out and not out.endswith("\n"):
+                    out += "\n"
+                out += format_compact_tools(tool_run) + "\n"
+            # mode == "off": omit tool lines completely
+            tool_run.clear()
+
+        for kind, value in self._segments:
+            if kind == "tool":
+                tool_run.append(value)
+            else:
+                _flush_tools()
+                out += value
+        _flush_tools()
+        return out
 
     @property
     def current_text(self) -> str:
-        return self._current
+        return self._render_segments()
 
     @property
     def needs_new_message(self) -> bool:
-        return len(self._current) > self.max_length
+        return len(self.current_text) > self.max_length
 
     def append_text(self, text: str):
-        self._current += text
+        if not text:
+            return
+        if self._segments and self._segments[-1][0] == "text":
+            self._segments[-1] = ("text", self._segments[-1][1] + text)
+        else:
+            self._segments.append(("text", text))
 
     def append_tool_call(self, line: str):
-        if self._current and not self._current.endswith("\n"):
-            self._current += "\n"
-        self._current += line + "\n"
+        self._segments.append(("tool", line))
+
+    def prepend_text(self, prefix: str):
+        if not prefix:
+            return
+        if self._segments and self._segments[0][0] == "text":
+            self._segments[0] = ("text", prefix + self._segments[0][1])
+        else:
+            self._segments.insert(0, ("text", prefix))
+
+    def split_on_marker(self, marker: str) -> tuple[bool, str] | None:
+        """If the trailing text segment contains marker, split it out.
+
+        Returns (has_content_before, after_text), or None if marker is absent.
+        """
+        if not self._segments or self._segments[-1][0] != "text":
+            return None
+        tail = self._segments[-1][1]
+        if marker not in tail:
+            return None
+        before, after = tail.split(marker, 1)
+        if before:
+            self._segments[-1] = ("text", before)
+        else:
+            self._segments.pop()
+        return bool(self.current_text.strip()), after
 
     def complete_current(self) -> str:
         """Finalize current buffer and start new one. Returns completed text."""
-        text = self._current
+        text = self._render_segments()
         if len(text) <= self.max_length:
             completed = text
-            self._current = ""
+            self._segments = []
         else:
             split_at = text.rfind("\n", 0, self.max_length)
             if split_at < self.max_length // 2:
                 split_at = self.max_length
             completed = text[:split_at]
-            self._current = text[split_at:].lstrip("\n")
+            remainder = text[split_at:].lstrip("\n")
+            self._segments = [("text", remainder)] if remainder else []
         self._chunks.append(completed)
         return completed
 
@@ -74,7 +171,7 @@ class MessageChain:
 
     def render(self) -> str:
         """Render current buffer with footer for display."""
-        text = self._current
+        text = self._render_segments()
         if self._footer:
             text = text.rstrip() + "\n\n" + self._footer
         return text
@@ -96,6 +193,7 @@ class TelegramStream:
         update_interval: float = 2.0,
         reply_markup: InlineKeyboardMarkup | None = None,
         message_thread_id: int | None = None,
+        tool_mode: str = "compact",
     ):
         self.bot = bot
         self.chat_id = chat_id
@@ -106,7 +204,8 @@ class TelegramStream:
         )
         self.update_interval = update_interval
         self.reply_markup = reply_markup
-        self.chain = MessageChain()
+        self.tool_mode = normalize_tool_mode(tool_mode)
+        self.chain = MessageChain(tool_mode=self.tool_mode)
         self._current_msg: Message | None = None
         self._first_msg: Message | None = None
         self._last_update: float = 0.0
@@ -247,14 +346,38 @@ class TelegramStream:
         # Split the stream into separate messages on ===MSG===. A delimiter that
         # straddles two deltas (e.g. "===MS" then "G===") just matches once the
         # remainder arrives — `in` is False until then, so nothing leaks.
-        while self.SPLIT_MARKER in self.chain._current:
-            before, after = self.chain._current.split(self.SPLIT_MARKER, 1)
-            if before.strip():
-                self.chain._current = before
+        while (split := self.chain.split_on_marker(self.SPLIT_MARKER)) is not None:
+            has_before, after = split
+            if has_before:
                 await self.start_new_message()  # finalize `before`, open fresh placeholder
-            self.chain._current = after  # drop the delimiter; continue with the rest
+            else:
+                self.chain = MessageChain(tool_mode=self.tool_mode)
+            if after:
+                self.chain.append_text(after)
             self._dirty = True
         await self._maybe_update()
+
+    async def set_tool_mode(self, mode: str, reply_markup: InlineKeyboardMarkup | None = None):
+        """Switch tool display mode live and immediately re-render the active message."""
+        async with self._lock:
+            self.tool_mode = normalize_tool_mode(mode)
+            self.chain.tool_mode = self.tool_mode
+            if reply_markup is not None:
+                self.reply_markup = reply_markup
+            if self.draft_mode:
+                if self._closed:
+                    return
+                await self._push_draft()
+                self._last_update = time.time()
+                self._dirty = False
+                return
+            if not self._current_msg:
+                return
+            display = self.chain.render()
+            target_text = display if display.strip() else "⏳ Thinking..."
+            await self._edit_message(self._current_msg, target_text, reply_markup=self.reply_markup)
+            self._last_update = time.time()
+            self._dirty = False
 
     async def push_tool_call(self, line: str):
         self.chain.append_tool_call(line)
@@ -309,7 +432,7 @@ class TelegramStream:
                 display = self.chain.render()
                 if display.strip():
                     await self._send_final(display)
-                self.chain = MessageChain()
+                self.chain = MessageChain(tool_mode=self.tool_mode)
                 self._dirty = False
                 self._last_update = 0.0
                 self._new_draft()
@@ -325,7 +448,7 @@ class TelegramStream:
                     pass
 
             # Reset for new content
-            self.chain = MessageChain()
+            self.chain = MessageChain(tool_mode=self.tool_mode)
             self._dirty = False
             self._last_update = 0.0
 
@@ -345,12 +468,12 @@ class TelegramStream:
                 self._closed = True
                 self._stop_keepalive()
             if cancelled:
-                self.chain._current = "🛑 Cancelled\n\n" + self.chain._current
+                self.chain.prepend_text("🛑 Cancelled\n\n")
             if footer:
                 self.chain.set_footer(footer)
 
             # Silent pulse: treat bare "---" as no content
-            raw = self.chain._current.strip()
+            raw = self.chain.current_text.strip()
             if raw.strip("-") == "" and len(raw) <= 5 and raw:
                 if self._current_msg:
                     try:
@@ -359,12 +482,12 @@ class TelegramStream:
                         pass
                 return
 
-            has_content = bool(self.chain._current.strip() or self.chain._chunks)
+            has_content = bool(self.chain.current_text.strip() or self.chain._chunks)
             display = self.chain.render()
 
             if self.draft_mode:
                 # Draft vanishes by itself once a message is sent (or in ~30 s).
-                if self.chain._current.strip() and display.strip():
+                if self.chain.current_text.strip() and display.strip():
                     await self._send_final(display)
                 return
 
