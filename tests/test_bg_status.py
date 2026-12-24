@@ -646,6 +646,20 @@ class TestBgStatusIndicator:
             await watcher
 
 
+    @pytest.mark.parametrize("edit_error", [None, BadRequest("Message can't be edited"), TimedOut()])
+    async def test_message_too_old_to_delete_is_closed_instead(self, tmp_path, edit_error):
+        """Bots cannot delete messages older than 48 h: the old "running: …" must not stay."""
+        bot = _make_fake_bot()
+        bot.delete_message = AsyncMock(side_effect=BadRequest("Message can't be deleted for everyone"))
+        bot.edit_message_text = AsyncMock(side_effect=edit_error)
+        indicator = BgStatusIndicator(chat_id=42, get_tasks=lambda: [], state_path=tmp_path / "s.json")
+
+        assert await indicator._delete_message(bot, 42, 7) is True
+        bot.edit_message_text.assert_awaited_once_with(
+            chat_id=42, message_id=7, text="⚙️ Background: finished"
+        )
+
+
 class TestBotBgStatusIntegration:
     @pytest.mark.asyncio
     async def test_stop_bg_callback_cancels_headless_task_and_deletes_status(self, tmp_path):

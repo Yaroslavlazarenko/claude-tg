@@ -461,7 +461,11 @@ class BgStatusIndicator:
             return True
         except BadRequest as e:
             msg = str(e).lower()
-            if "not found" in msg or "can't be deleted" in msg or "cant be deleted" in msg:
+            if "can't be deleted" in msg or "cant be deleted" in msg:
+                # Older than 48 h: do not leave "running: …" standing in the chat
+                await self._close_message(bot, chat_id, message_id)
+                return True
+            if "not found" in msg:
                 logger.debug("bg_status message %s already gone: %s", message_id, e)
                 return True
             logger.warning("bg_status delete_message BadRequest (%s): %s", message_id, e)
@@ -479,6 +483,16 @@ class BgStatusIndicator:
         except Exception as e:
             logger.debug("bg_status delete_message unexpected error (%s): %s", message_id, e)
             return False
+
+    async def _close_message(self, bot: Any, chat_id: int, message_id: int) -> None:
+        """Replace a status message that Telegram no longer lets us delete (best effort)."""
+        try:
+            await asyncio.wait_for(
+                bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="⚙️ Background: finished"),
+                timeout=5.0,
+            )
+        except (TelegramError, asyncio.TimeoutError) as e:
+            logger.info("bg_status message %s could not be closed: %s", message_id, e)
 
     async def cleanup_stale(self, bot: Any) -> bool:
         """Unpin best-effort and delete an orphaned status message persisted from a previous bot process."""
