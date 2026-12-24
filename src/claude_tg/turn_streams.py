@@ -7,20 +7,21 @@ from .stream import TelegramStream
 class _LazyStream:
     """Lazy TelegramStream proxy for orphan turns (see _watch_orphan_turns).
 
-    The real Telegram message is created only once the turn produces answer text:
-    a quiet turn made of tool calls alone (a pulse or wakeup that has nothing to
-    say) leaves nothing in the chat. Tool calls before the first text are buffered
-    and replayed into the new message so it looks like any other turn.
+    The real Telegram message is created only once the turn produces answer text
+    or a notice (e.g. an error): a quiet turn made of tool calls alone (a pulse or
+    wakeup that has nothing to say) leaves nothing in the chat. Tool calls before
+    that are buffered and replayed into the new message so it looks like any other turn.
     """
 
-    _TOOL_REPLAY_LIMIT = 15
+    _REPLAY_LIMIT = 15
 
     def __init__(self, factory, bot, chat_id: int, message_thread_id: int | None = None):
         self._factory = factory
         self._real: TelegramStream | None = None
-        self._tool_lines: list[str] = []
+        self._early_tools: list[str] = []
         self._tool_mode_override: tuple[str, object] | None = None
         self._model: str = ""
+        self._closed = False
         # SubagentStreamer and the silence watchdog in _stream_turn use stream.bot
         # and stream.chat_id directly, so they need no placeholder message.
         self.bot = bot
@@ -28,7 +29,7 @@ class _LazyStream:
         self.message_thread_id = normalize_thread_id(message_thread_id)
 
     async def start(self):
-        return None  # created on the first text
+        return None  # created on the first text or notice
 
     async def _materialize(self):
         if self._real is None:
@@ -39,12 +40,15 @@ class _LazyStream:
                 self._real.chain.tool_mode = self._real.tool_mode
                 if markup is not None:
                     self._real.reply_markup = markup
+            # Fill the buffer before start(), so that the first view shows all of it at once
+            chain = self._real.chain
+            chain.model = self._model
+            for line in self._early_tools[-self._REPLAY_LIMIT:]:
+                chain.append_tool_call(line)
+            chain.tool_count = len(self._early_tools)
+            chain.tool_done()  # the model writes, so no tool is running
+            self._early_tools.clear()
             await self._real.start()
-            if self._model:
-                await self._real.set_model(self._model)
-            for line in self._tool_lines[-self._TOOL_REPLAY_LIMIT:]:
-                await self._real.push_tool_call(line)
-            self._tool_lines.clear()
 
     async def set_tool_mode(self, mode: str, reply_markup=None):
         if self._real is not None:
@@ -53,7 +57,7 @@ class _LazyStream:
             self._tool_mode_override = (mode, reply_markup)
 
     async def push_text(self, text: str):
-        if self._real is None and not text.strip():
+        if self._real is None and (self._closed or not text.strip()):
             return
         await self._materialize()
         await self._real.push_text(text)
@@ -62,15 +66,17 @@ class _LazyStream:
         if self._real is not None:
             await self._real.push_tool_call(line)
         else:
-            self._tool_lines.append(line)
+            self._early_tools.append(line)
 
     async def push_tool_result(self, html: str):
         if self._real is not None:
             await self._real.push_tool_result(html)
 
     async def push_notice(self, text: str):
-        if self._real is not None:
-            await self._real.push_notice(text)
+        if self._real is None and self._closed:
+            return
+        await self._materialize()
+        await self._real.push_notice(text)
 
     async def new_text_block(self):
         if self._real is not None:
@@ -90,6 +96,7 @@ class _LazyStream:
             await self._real.start_new_message()
 
     async def finalize(self, footer: str = "", cancelled: bool = False):
+        self._closed = True
         if self._real is not None:
             await self._real.finalize(footer=footer, cancelled=cancelled)
 

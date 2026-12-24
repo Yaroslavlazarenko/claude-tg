@@ -6,21 +6,30 @@ projects/-root/<session>/subagents/agent-<agentId>.jsonl, which is matched to th
 launch through agent-<agentId>.meta.json (toolUseId == the Agent's tool_use_id).
 
 Isolated from the main stream: one instance per turn, one asyncio.Task per
-subagent; errors are swallowed so they can never break the main answer.
+subagent (one in the background can outlive the turn); errors are swallowed so they can never break the main answer.
 """
 import asyncio
+import contextlib
 import glob
 import html
 import json
+import logging
 import os
-import time
+import re
+from collections.abc import Callable
 from pathlib import Path
+
+from telegram.error import RetryAfter
+
+from .tg_send import flood_wait, message_gone, not_modified, with_retry
+
+logger = logging.getLogger(__name__)
 
 
 def _project_dir(work_dir: str | None = None) -> str:
     """Resolve Claude Code project transcript directory for work_dir."""
     resolved = os.path.abspath(work_dir or os.getcwd())
-    slug = resolved.replace("/", "-")
+    slug = re.sub(r"[^a-zA-Z0-9]", "-", resolved)  # the way the CLI names it
     return str(Path.home() / ".claude" / "projects" / slug)
 
 
@@ -32,6 +41,7 @@ _MAX_STEPS = 8        # last N steps shown in the message
 _EDIT_EVERY = 2.0     # at most once every N seconds (Telegram rate limit)
 _POLL = 1.0
 _FIND_TIMEOUT = 15
+_FINISH_WAIT = 0.5    # how long the turn waits for the final state to appear
 
 
 def _step_line(block: dict) -> str:
@@ -56,19 +66,24 @@ def _plural_steps(n: int) -> str:
     return f"{n} step" if n == 1 else f"{n} steps"
 
 
-async def _find_agent_file(tool_use_id: str, project_dir: str | None = None) -> str | None:
-    """Find agent-<id>.jsonl by toolUseId in meta.json (polling)."""
-    base = project_dir or PROJ
-    deadline = time.monotonic() + _FIND_TIMEOUT
-    while time.monotonic() < deadline:
-        for meta in glob.glob(f"{base}/*/subagents/*.meta.json"):
-            try:
-                if json.load(open(meta, encoding="utf-8")).get("toolUseId") == tool_use_id:
-                    return meta[:-len(".meta.json")] + ".jsonl"
-            except Exception:
-                continue
-        await asyncio.sleep(0.5)
+def _find_agent_file(tool_use_id: str, project_dir: str | None = None) -> str | None:
+    """Find agent-<id>.jsonl by toolUseId in meta.json."""
+    for meta in glob.glob(f"{project_dir or PROJ}/*/subagents/*.meta.json"):
+        try:
+            if json.loads(Path(meta).read_text(encoding="utf-8")).get("toolUseId") == tool_use_id:
+                return meta[:-len(".meta.json")] + ".jsonl"
+        except Exception:
+            continue
     return None
+
+
+def _read_new(path: str, pos: int, *, last: bool) -> tuple[str, int]:
+    """Read what was added to the transcript since `pos`; a half-written line waits for the next time."""
+    with open(path, "rb") as f:
+        f.seek(pos)
+        data = f.read()
+    end = len(data) if last else data.rfind(b"\n") + 1
+    return data[:end].decode("utf-8", errors="ignore"), pos + end
 
 
 def _ingest(chunk: str, steps: list[str], prev_final: str) -> str:
@@ -93,99 +108,143 @@ def _ingest(chunk: str, steps: list[str], prev_final: str) -> str:
     return final
 
 
+def _render(header: str, steps: list[str], found: bool, done: bool, final_text: str) -> str:
+    lines = [header, *steps[-_MAX_STEPS:]]
+    if done:
+        lines.append("✅ <b>done</b>" + (f" · {_plural_steps(len(steps))}" if steps else ""))
+        if final_text:
+            lines.append(f"💬 {html.escape(final_text[:120])}")
+    elif not steps:
+        lines.append("⏳ working…" if found else "⏳ starting…")
+    return "\n".join(lines)
+
+
+class _ProgressMessage:
+    """One message, created and then edited. A failed update is skipped, the next one shows the current state."""
+
+    def __init__(self, bot, chat_id, message_thread_id: int | None):
+        self.bot = bot
+        self.chat_id = chat_id
+        self._thread = {"message_thread_id": message_thread_id} if message_thread_id else {}
+        self._id: int | None = None
+        self._text = ""
+        self._next_edit = 0.0
+        self._not_before = 0.0  # flood control, or the last updates failed
+        self._failures = 0
+        self._deleted = False  # by the user, who does not want to see it
+
+    async def show(self, text: str, *, final: bool = False):
+        now = asyncio.get_running_loop().time
+        if text == self._text or self._deleted:
+            return
+        if final:  # there is no next update that could make up for it
+            await asyncio.sleep(max(self._not_before - now(), 0))
+        elif now() < max(self._next_edit, self._not_before):
+            return
+        try:
+            await with_retry(lambda: self._put(text), what="Subagent message", max_wait=60 if final else 0)
+        except Exception as e:
+            if not not_modified(e):
+                pause = flood_wait(e) if isinstance(e, RetryAfter) else min(_EDIT_EVERY * 2 ** min(self._failures, 5), 30)
+                self._failures += 1
+                self._not_before = now() + pause
+                self._deleted = message_gone(e)
+                logger.warning("Subagent message not updated: %s", e)
+                return
+        self._text = text
+        self._failures = 0
+        self._next_edit = now() + _EDIT_EVERY
+
+    async def _put(self, text: str):
+        if self._id is None:
+            msg = await self.bot.send_message(
+                self.chat_id, text, parse_mode="HTML", disable_web_page_preview=True, **self._thread)
+            self._id = msg.message_id
+        else:
+            await self.bot.edit_message_text(
+                text=text, chat_id=self.chat_id, message_id=self._id,
+                parse_mode="HTML", disable_web_page_preview=True)
+
+
 class SubagentStreamer:
     """One instance per turn. Streams subagents into separate messages."""
 
-    def __init__(self, bot, chat_id, message_thread_id: int | None = None, work_dir: str | None = None):
+    def __init__(
+        self,
+        bot,
+        chat_id,
+        message_thread_id: int | None = None,
+        work_dir: str | None = None,
+        in_background: Callable[[str], bool] = lambda tool_use_id: False,
+    ):
         self.bot = bot
+        # Whether a subagent goes on although its Agent call has returned
+        self._in_background = in_background
         self.chat_id = chat_id
         tid = int(message_thread_id) if message_thread_id else 0
         self.message_thread_id: int | None = tid if tid > 1 else None
         self.project_dir: str | None = _project_dir(work_dir) if work_dir else None
-        self._tasks: dict[str, asyncio.Task] = {}
+        self._running: dict[str, tuple[asyncio.Task, asyncio.Event]] = {}
 
     async def start(self, tool_use_id: str, description: str, agent_type: str):
-        if not tool_use_id or tool_use_id in self._tasks:
+        if not tool_use_id or tool_use_id in self._running:
             return
-        self._tasks[tool_use_id] = asyncio.create_task(
-            self._run(tool_use_id, description or "subagent", agent_type or ""))
+        done = asyncio.Event()
+        task = asyncio.create_task(self._run(tool_use_id, description or "subagent", agent_type or "", done))
+        self._running[tool_use_id] = (task, done)
 
     async def finish(self, tool_use_id: str):
-        t = self._tasks.pop(tool_use_id, None)
-        if t and not t.done():
-            t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
+        await self._finish([tool_use_id])
 
     async def finish_all(self):
-        for tid in list(self._tasks):
-            await self.finish(tid)
+        await self._finish(list(self._running))
+
+    async def _finish(self, tool_use_ids: list[str]):
+        """The Agent calls have returned: have the final state shown, now or when the subagent is done.
+
+        If Telegram is in trouble, that goes on without the turn.
+        """
+        tasks = []
+        for tool_use_id in tool_use_ids:
+            if tool_use_id in self._running:
+                task, done = self._running.pop(tool_use_id)
+                done.set()
+                if not self._in_background(tool_use_id):
+                    tasks.append(task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=_FINISH_WAIT)
 
     def tracks(self, tool_use_id: str) -> bool:
-        return tool_use_id in self._tasks
+        return tool_use_id in self._running
 
-    async def _edit(self, mid: int, header: str, steps: list[str], done: bool, final_text: str = ""):
-        body = "\n".join(steps[-_MAX_STEPS:]) if steps else "⏳ working…"
-        tail = ""
-        if done:
-            tail = f"\n✅ <b>done</b> · {_plural_steps(len(steps))}"
-            if final_text:
-                tail += f"\n💬 {html.escape(final_text[:120])}"
-        try:
-            await self.bot.edit_message_text(
-                text=f"{header}\n{body}{tail}",
-                chat_id=self.chat_id, message_id=mid,
-                parse_mode="HTML", disable_web_page_preview=True)
-        except Exception:
-            pass
-
-    async def _run(self, tool_use_id, desc, atype):
+    async def _run(self, tool_use_id: str, desc: str, atype: str, done: asyncio.Event):
         header = f"🤖 <b>Subagent</b>: {html.escape(desc)}"
         if atype:
             header += f" <i>[{html.escape(atype)}]</i>"
-        try:
-            kwargs = {"message_thread_id": self.message_thread_id} if self.message_thread_id else {}
-            msg = await self.bot.send_message(
-                self.chat_id, f"{header}\n⏳ starting…",
-                parse_mode="HTML", disable_web_page_preview=True,
-                **kwargs)
-        except Exception:
-            return
-        mid = msg.message_id
-        path = await _find_agent_file(tool_use_id, project_dir=self.project_dir)
-        if not path:
-            await self._edit(mid, header, [], False)
-            return
+        message = _ProgressMessage(self.bot, self.chat_id, self.message_thread_id)
+        now = asyncio.get_running_loop().time
+        give_up_search = now() + _FIND_TIMEOUT
+        path: str | None = None
+        pos = 0
         steps: list[str] = []
         final_text = ""
-        pos = 0
-        last_edit = 0.0
         try:
             while True:
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    size = pos
-                if size > pos:
-                    with open(path, encoding="utf-8", errors="ignore") as f:
-                        f.seek(pos)
-                        chunk = f.read()
-                        pos = f.tell()
-                    final_text = _ingest(chunk, steps, final_text)
-                    now = time.monotonic()
-                    if now - last_edit > _EDIT_EVERY:
-                        last_edit = now
-                        await self._edit(mid, header, steps, False)
-                await asyncio.sleep(_POLL)
-        except asyncio.CancelledError:
-            # read the tail: the final output may have arrived at the last moment
-            try:
-                with open(path, encoding="utf-8", errors="ignore") as f:
-                    f.seek(pos)
-                    final_text = _ingest(f.read(), steps, final_text)
-            except Exception:
-                pass
-            await self._edit(mid, header, steps, True, final_text)
-            raise
+                # Checked before reading, so that the last steps are not missed
+                last = done.is_set() and not self._in_background(tool_use_id)
+                if path is None and (last or now() < give_up_search):
+                    path = _find_agent_file(tool_use_id, self.project_dir)
+                if path is not None:
+                    with contextlib.suppress(OSError):
+                        chunk, pos = _read_new(path, pos, last=last)
+                        final_text = _ingest(chunk, steps, final_text)
+                await message.show(_render(header, steps, path is not None, last, final_text), final=last)
+                if last:
+                    return
+                if done.is_set():
+                    await asyncio.sleep(_POLL)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(done.wait(), _POLL)
+        except Exception:
+            logger.exception("Subagent progress stopped (tool_use_id=%s)", tool_use_id)
