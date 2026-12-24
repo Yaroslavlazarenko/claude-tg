@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -57,8 +58,9 @@ class RunnerEvent:
     num_turns: int = 0
     cost_usd: float = 0.0
     context_pct: float | None = None
-    model: str = ""
+    model: str = ""  # INIT: the model asked for; RESULT: those that answered
     active_bg_tasks: int = 0
+    parent_tool_id: str = ""  # set: a subagent did this, started by that Agent call
 
 
 @dataclass
@@ -73,6 +75,12 @@ class BackgroundTask:
 
 
 _TASK_KINDS = {"local_bash": "shell", "local_agent": "agent", "local_workflow": "agent"}
+
+
+# A message that a turn did not take in gets a turn of its own, normally at once. The limit is
+# for messages that Claude drops without a word, e.g. because a hook blocks them.
+_FOLLOW_UP_WAIT = 60.0
+_FOLLOW_UP_WAIT_OLD_CLI = 2.0  # older CLIs do not tell what a turn took in
 
 
 # Queue sentinel types — signal EOF or errors from the background reader.
@@ -96,13 +104,18 @@ class _Cancelled:
     """Turn was cancelled via cancel()."""
 
 
+def _error_events(text: str) -> tuple[RunnerEvent, RunnerEvent]:
+    """An error is a paragraph of its own, it does not continue what Claude was writing."""
+    return RunnerEvent(type=EventType.TEXT_BLOCK), RunnerEvent(type=EventType.TEXT_DELTA, text=f"❌ {text}")
+
+
 class StreamParser:
     """Parse NDJSON stream events from Claude Code CLI."""
 
     def __init__(self):
         self._last_turn_input: int = 0  # Track last turn's input tokens
         self._context_window: int = 200_000  # Updated from modelUsage when available
-        self._saw_text_delta: bool = False  # Guards fallback text extraction on stream=False
+        self._streamed_text: str = ""  # Text since the last tool call that arrived as deltas
 
     def parse(self, data: dict) -> RunnerEvent | None:
         if not isinstance(data, dict):
@@ -135,6 +148,17 @@ class StreamParser:
             return self._parse_sdk_result(message)
         return None
 
+    def _text_not_streamed(self, texts: list[str]) -> RunnerEvent | None:
+        """Text of a complete message, unless its deltas have arrived already.
+
+        They have not if the request did not stream: a gateway fallback, the CLI's second try
+        after a broken stream, or a message of the CLI itself such as an API error.
+        """
+        text = "".join(texts)
+        if not text or text in self._streamed_text:
+            return None
+        return RunnerEvent(type=EventType.TEXT_DELTA, text=text)
+
     def _parse_sdk_assistant(self, msg: AssistantMessage) -> RunnerEvent | None:
         usage = msg.usage or {}
         if isinstance(usage, dict):
@@ -149,24 +173,18 @@ class StreamParser:
         content = msg.content or []
         for block in content:
             if isinstance(block, ToolUseBlock):
-                self._saw_text_delta = False
+                self._streamed_text = ""
                 return RunnerEvent(
                     type=EventType.TOOL_USE,
                     tool_name=block.name,
                     tool_input=block.input or {},
                     tool_id=block.id,
                 )
-        # Fallback for non-streaming responses (e.g. proxy fallback with stream=False)
-        # where Claude CLI emits full text in AssistantMessage with no text_delta.
-        if not self._saw_text_delta:
-            texts = [
-                block.text
-                for block in content
-                if isinstance(block, TextBlock) and block.text
-            ]
-            if texts:
-                return RunnerEvent(type=EventType.TEXT_DELTA, text="".join(texts))
-        return None
+        return self._text_not_streamed([
+            block.text
+            for block in content
+            if isinstance(block, TextBlock) and block.text
+        ])
 
     def _parse_sdk_user(self, msg: UserMessage) -> RunnerEvent | None:
         content = msg.content
@@ -229,7 +247,7 @@ class StreamParser:
             used_pct = min(round(context_tokens / max_ctx * 100), 100.0)
 
         self._last_turn_input = 0
-        self._saw_text_delta = False
+        self._streamed_text = ""
 
         return RunnerEvent(
             type=EventType.RESULT,
@@ -248,6 +266,7 @@ class StreamParser:
             return RunnerEvent(
                 type=EventType.INIT,
                 session_id=data.get("session_id", ""),
+                model=data.get("model") or "",
             )
         if subtype == "compact_boundary":
             meta = data.get("compact_metadata") or {}
@@ -257,7 +276,7 @@ class StreamParser:
                 msg = f"🗜 Context compacted: {pre:,} → {post:,} tokens"
             else:
                 msg = "🗜 Context compacted"
-            return RunnerEvent(type=EventType.TEXT_DELTA, text=msg)
+            return RunnerEvent(type=EventType.NOTICE, text=msg)
         return None
 
     def _parse_stream_event(self, data: dict) -> RunnerEvent | None:
@@ -268,8 +287,7 @@ class StreamParser:
             delta = inner.get("delta", {})
             if delta.get("type") == "text_delta":
                 txt = delta.get("text", "")
-                if txt:
-                    self._saw_text_delta = True
+                self._streamed_text += txt
                 return RunnerEvent(
                     type=EventType.TEXT_DELTA,
                     text=txt,
@@ -277,6 +295,8 @@ class StreamParser:
 
         elif inner_type == "content_block_start":
             block = inner.get("content_block", {})
+            if block.get("type") == "text":
+                return RunnerEvent(type=EventType.TEXT_BLOCK)
             if block.get("type") == "tool_use":
                 return RunnerEvent(
                     type=EventType.TOOL_START,
@@ -305,24 +325,18 @@ class StreamParser:
             return None
         for block in content:
             if isinstance(block, dict) and block.get("type") == "tool_use":
-                self._saw_text_delta = False
+                self._streamed_text = ""
                 return RunnerEvent(
                     type=EventType.TOOL_USE,
                     tool_name=block.get("name", ""),
                     tool_input=block.get("input", {}),
                     tool_id=block.get("id", ""),
                 )
-        # Fallback for non-streaming responses (e.g. proxy fallback with stream=False)
-        # where Claude CLI emits full text in the `assistant` event with no text_delta.
-        if not self._saw_text_delta:
-            texts = [
-                block.get("text", "")
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
-            ]
-            if texts:
-                return RunnerEvent(type=EventType.TEXT_DELTA, text="".join(texts))
-        return None
+        return self._text_not_streamed([
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+        ])
 
     def _parse_user(self, data: dict) -> RunnerEvent | None:
         msg = data.get("message")
@@ -394,7 +408,7 @@ class StreamParser:
 
         # Reset for next execution
         self._last_turn_input = 0
-        self._saw_text_delta = False
+        self._streamed_text = ""
 
         return RunnerEvent(
             type=EventType.RESULT,
@@ -492,10 +506,19 @@ class ClaudeRunner:
         self._connected: bool = False
         self.is_processing = False
         self._parser = StreamParser()
+        self._subagent_parser = StreamParser()
         self._event_queue: asyncio.Queue[RunnerEvent | _EOF | _Error | _Cancelled] = asyncio.Queue()
+        self._turn_open: bool = False  # the last event in the queue is not the end of a turn
         self._reader_task: asyncio.Task | None = None
         self._header_proxy: HeaderCaptureProxy | None = None
         self._start_lock: asyncio.Lock = asyncio.Lock()
+        self._generation: int = 0  # grows with every cancel() and stop()
+        self.main_model: str = ""  # the model this session asks the gateway for
+        self.routed_model: str = ""  # the one that answers the running turn right now
+        self._model_changed = asyncio.Event()
+        self.last_message_at: float = 0.0  # monotonic time of Claude's last sign of life
+        self._unanswered: list[str] = []  # uuids of prompts that no finished turn has taken in
+        self._names_prompts: bool = False  # the CLI tells which prompts a turn took in
         self._stderr_lines: deque[str] = deque(maxlen=50)
         self._mcp_fingerprint: str = ""
         # Active background tasks/subagents (task_id -> tool_use_id)
@@ -772,12 +795,11 @@ class ClaudeRunner:
             or ""
         ).strip()
         if upstream_base.startswith(("http://", "https://")):
-            if self._header_proxy is None or self._header_proxy.upstream_url != upstream_base.rstrip("/"):
-                if self._header_proxy is not None:
-                    await self._header_proxy.stop()
-                self._header_proxy = HeaderCaptureProxy(upstream_base)
+            await self._stop_proxy()
+            proxy = HeaderCaptureProxy(upstream_base, on_model=self._on_routed_model)
             try:
-                proc_env["ANTHROPIC_BASE_URL"] = await self._header_proxy.start()
+                proc_env["ANTHROPIC_BASE_URL"] = await proxy.start()
+                self._header_proxy = proxy
             except Exception as e:
                 logger.warning("HeaderCaptureProxy failed to start, using direct URL: %s", e)
 
@@ -852,35 +874,78 @@ class ClaudeRunner:
             stderr=self._on_stderr_line,
         )
 
+    async def _stop_proxy(self) -> None:
+        proxy, self._header_proxy = self._header_proxy, None
+        if proxy:
+            await proxy.stop()
+
+    def _detach(self) -> tuple:
+        """Take the current process off the runner, in one step without an await.
+
+        So a turn that begins while the process goes away starts a new one, and
+        a turn that still reads from the old one cannot get events of the next.
+        """
+        old = (self._client, self._reader_task, self._header_proxy, self._event_queue)
+        while not self._event_queue.empty():
+            self._event_queue.get_nowait()
+        self._client = self._reader_task = self._header_proxy = None
+        self._event_queue = asyncio.Queue()
+        self._connected = False
+        self._mcp_fingerprint = ""
+        self._parser, self._subagent_parser = StreamParser(), StreamParser()
+        self._turn_open = False
+        self._unanswered.clear()
+        self.main_model = self.routed_model = ""
+        self.clear_background_tasks()
+        return old
+
+    @staticmethod
+    async def _dispose(client, reader, proxy, queue, *, interrupt: bool = False) -> None:
+        """Shut down a detached process and end the turn that reads from it, if any."""
+        try:
+            if reader and not reader.done():
+                reader.cancel()
+                await asyncio.wait({reader})
+            if client and interrupt:
+                try:
+                    await asyncio.wait_for(client.interrupt(), timeout=2.0)
+                except Exception as e:
+                    logger.debug("Ignoring interrupt error: %s", e)
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception as e:
+                    logger.debug("Ignoring disconnect error: %s", e)
+        finally:
+            try:
+                if proxy:
+                    await proxy.stop()
+            finally:
+                # Last, with no await after it: whoever cancels a turn marks its
+                # message as cancelled before the turn itself closes it
+                queue.put_nowait(_Cancelled())
+
     async def _spawn_process(self):
         """Connect a new ClaudeSDKClient (caller holds _start_lock)."""
-        await self._cleanup_reader()
-
-        # Disconnect stale client if any
-        if self._client is not None:
-            try:
-                await self._client.disconnect()
-            except Exception:
-                pass
-            self._client = None
-            self._connected = False
-            self._mcp_fingerprint = ""
-
-        # Clear stale queue items and stderr buffer from previous process
-        while not self._event_queue.empty():
-            try:
-                self._event_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        generation = self._generation
+        await self._dispose(*self._detach())
         self._stderr_lines.clear()
-        self.clear_background_tasks()
 
         options = await self._build_options()
         # Capture fingerprint before connect() so concurrent updates during startup
         # are detected on the next turn rather than silently masked.
         spawn_fingerprint = compute_mcp_fingerprint().digest
         client = ClaudeSDKClient(options=options)
-        await client.connect()
+        try:
+            await client.connect()
+        except BaseException:
+            await self._stop_proxy()
+            raise
+        if generation != self._generation:
+            # Cancelled meanwhile, maybe by /clear: then this client resumes the wrong session
+            await self._dispose(client, None, self._header_proxy, asyncio.Queue())
+            self._header_proxy = None
+            return
         self._client = client
         self._connected = True
         self._mcp_fingerprint = spawn_fingerprint
@@ -898,238 +963,244 @@ class ClaudeRunner:
         """Send a user message through ClaudeSDKClient."""
         if not self._client or not self.process_alive:
             raise RuntimeError("Process not alive")
-        await self._client.query(text)
+        prompt_id = str(uuid.uuid4())
+
+        async def message():
+            yield {
+                "type": "user",
+                "uuid": prompt_id,  # results list the messages they took in by this
+                "message": {"role": "user", "content": text},
+                "parent_tool_use_id": None,
+            }
+
+        self._unanswered.append(prompt_id)  # first, the result must not overtake it
+        try:
+            await self._client.query(message())
+        except BaseException:
+            if prompt_id in self._unanswered:
+                self._unanswered.remove(prompt_id)
+            raise
+
+    @property
+    def unanswered_prompts(self) -> int:
+        """Number of prompts Claude has received, but no finished turn has taken in."""
+        return len(self._unanswered)
+
+    def _settle_prompts(self, result: ResultMessage) -> None:
+        """Strike off the prompts that a finished turn has taken in."""
+        taken_in = getattr(result, "user_message_uuids", None)
+        if taken_in is None and getattr(result, "user_message_uuid", None):
+            taken_in = [result.user_message_uuid]
+        if taken_in is not None:
+            self._names_prompts = True
+            self._unanswered = [p for p in self._unanswered if p not in taken_in]
+        elif not self._names_prompts and (getattr(result, "origin", None) or {}).get("kind") in (None, "human"):
+            # Older CLIs name no prompts. Claude takes them in order, so at least the
+            # oldest is done, unless Claude started this turn itself (another origin)
+            del self._unanswered[:1]
+
+    async def wait_for_follow_up(self) -> bool:
+        """After a turn: wait for the next one if Claude still owes it. True if it has begun."""
+        limit = _FOLLOW_UP_WAIT if self._names_prompts else _FOLLOW_UP_WAIT_OLD_CLI
+        deadline = time.monotonic() + limit
+        generation = self._generation
+        while self._unanswered and not self.has_pending_events():
+            if time.monotonic() >= deadline:
+                # If the turn comes after all, _watch_orphan_turns delivers it
+                logger.warning("No turn for %d message(s) within %.0fs", len(self._unanswered), limit)
+                self._unanswered.clear()
+                break
+            await asyncio.sleep(0.05)
+            if generation != self._generation:
+                return False  # cancelled, what comes now belongs to a newer turn
+        return self.has_pending_events()
+
+    def _on_routed_model(self, model: str) -> None:
+        self.routed_model = model
+        self._model_changed.set()
+
+    async def routed_models(self) -> AsyncIterator[str]:
+        """Yield the model that answers the running turn, now and whenever it changes. Endless."""
+        shown = ""
+        while True:
+            self._model_changed.clear()
+            if self.routed_model and self.routed_model != shown:
+                shown = self.routed_model
+                yield shown
+            else:
+                await self._model_changed.wait()
 
     async def _message_reader(self):
         """Background task: continuously read SDK messages into _event_queue."""
-        client = self._client
+        client, queue = self._client, self._event_queue
         if client is None:
             return
         try:
             async for msg in client.receive_messages():
+                if not (isinstance(msg, SystemMessage) and msg.subtype == "api_retry"):
+                    self.last_message_at = time.monotonic()  # a retry shows that the model is silent
                 self._track_background_task_message(msg)
+                parent_tool_id = getattr(msg, "parent_tool_use_id", None) or ""
+                parser = self._subagent_parser if parent_tool_id else self._parser
                 try:
-                    event = self._parser.parse_sdk(msg)
+                    event = parser.parse_sdk(msg)
                 except Exception as e:
                     logger.warning("Failed to parse SDK message (%s): %r", e, msg)
                     continue
 
                 if event:
+                    event.parent_tool_id = parent_tool_id
                     self._record_tool_event(event)
                     if event.type == EventType.TOOL_USE:
                         logger.info(
-                            "Tool call: %s(%s)",
+                            "%s: %s(%s)",
+                            "Subagent tool call" if parent_tool_id else "Tool call",
                             event.tool_name,
                             json.dumps(event.tool_input, ensure_ascii=False)[:200],
                         )
                     elif event.type == EventType.TOOL_RESULT:
                         status = "error" if event.is_error else "ok"
                         logger.info("Tool result: %s (%s, %d chars)", event.tool_name, status, len(event.text))
+                    if event.parent_tool_id:
+                        # Not a step of the main conversation, SubagentStreamer shows these.
+                        # Subagents also work between turns, and an event in the queue would
+                        # look like a new turn
+                        continue
                     if event.session_id and event.type in (EventType.INIT, EventType.RESULT):
                         if event.session_id != self.session_id:
                             self.session_id = event.session_id
                             self.fork_session = False
                             self._save_persisted_session(event.session_id)
+                    if event.type == EventType.INIT:
+                        # Requests carry the name without a suffix such as [1m]
+                        self.main_model = event.model.partition("[")[0]
+                        if self._header_proxy:
+                            self._header_proxy.main_model = self.main_model
                     if event.type == EventType.RESULT:
+                        self._settle_prompts(msg)
                         event.active_bg_tasks = len(self._active_bg_tasks)
                         if not event.model and self._header_proxy:
-                            event.model = self._header_proxy.consume_last_routed_model() or ""
-                    await self._event_queue.put(event)
+                            event.model = self._header_proxy.take_models()
+                        self.routed_model = ""
+                    if event.type == EventType.TEXT_DELTA and isinstance(msg, AssistantMessage):
+                        # A complete message, no content_block_start came before it
+                        queue.put_nowait(RunnerEvent(type=EventType.TEXT_BLOCK))
+                    queue.put_nowait(event)
+                    self._turn_open = event.type != EventType.RESULT
 
             # Stream ended (EOF)
-            self._connected = False
-            self.clear_background_tasks()
-            await self._event_queue.put(_EOF(stderr=self._recent_stderr(), returncode=0))
+            end = _EOF(stderr=self._recent_stderr(), returncode=0)
         except asyncio.CancelledError:
             return
         except ProcessError as e:
-            self._connected = False
-            self.clear_background_tasks()
             logger.error("Claude SDK process error: %s", e)
             stderr_text = (getattr(e, "stderr", None) or self._recent_stderr() or str(e))[:2000]
             rc = getattr(e, "exit_code", None)
-            await self._event_queue.put(_EOF(stderr=stderr_text, returncode=rc if rc is not None else 1))
+            end = _EOF(stderr=stderr_text, returncode=rc if rc is not None else 1)
         except Exception as e:
-            self._connected = False
-            self.clear_background_tasks()
             logger.error("Background SDK reader crashed: %s", e)
-            await self._event_queue.put(_Error(message=str(e)))
+            end = _Error(message=str(e))
 
-    async def _read_until_result(self) -> AsyncIterator[RunnerEvent]:
+        self._connected = False
+        self.clear_background_tasks()
+        if self._turn_open or self._unanswered:  # else nobody waits for anything
+            queue.put_nowait(end)
+        self._unanswered.clear()
+        await self._stop_proxy()
+
+    async def _read_until_result(self, queue: asyncio.Queue | None = None) -> AsyncIterator[RunnerEvent]:
         """Yield events from the queue until RESULT or EOF/error sentinel."""
+        if queue is None:
+            queue = self._event_queue
         while True:
             try:
-                item = await asyncio.wait_for(self._event_queue.get(), timeout=30)
+                item = await asyncio.wait_for(queue.get(), timeout=30)
             except asyncio.TimeoutError:
                 reader_alive = self._reader_task is not None and not self._reader_task.done()
                 if self.process_alive and reader_alive:
                     continue  # Process running — tool may be blocking stdout
                 logger.error("Process/reader dead and queue empty — ending turn")
-                yield RunnerEvent(
-                    type=EventType.TEXT_DELTA,
-                    text="\n❌ Process exited unexpectedly",
-                )
+                for event in _error_events("Process exited unexpectedly"):
+                    yield event
                 return
 
             if isinstance(item, _Cancelled):
                 return
 
-            if isinstance(item, _EOF):
-                if item.stderr:
-                    yield RunnerEvent(
-                        type=EventType.TEXT_DELTA,
-                        text=f"\n❌ Error: {item.stderr}",
-                    )
+            if isinstance(item, (_EOF, _Error)):
+                if isinstance(item, _Error):
+                    text = f"Reader error: {item.message}"
+                elif item.stderr:
+                    text = f"Error: {item.stderr}"
                 else:
                     # Process exited without output — never leave the user
                     # staring at a "Thinking..." placeholder that silently vanishes
-                    rc = item.returncode
-                    logger.error("Process EOF with no output (rc=%d)", rc)
-                    yield RunnerEvent(
-                        type=EventType.TEXT_DELTA,
-                        text=f"\n❌ Process exited without response (rc={rc})",
-                    )
-                return
-
-            if isinstance(item, _Error):
-                yield RunnerEvent(
-                    type=EventType.TEXT_DELTA,
-                    text=f"\n❌ Reader error: {item.message}",
-                )
+                    logger.error("Process EOF with no output (rc=%d)", item.returncode)
+                    text = f"Process exited without response (rc={item.returncode})"
+                for event in _error_events(text):
+                    yield event
                 return
 
             yield item
             if item.type == EventType.RESULT:
                 return
 
-    async def _drain_pending(self):
-        """Drain any pending events from the queue (non-blocking)."""
-        drained = 0
-        while not self._event_queue.empty():
-            try:
-                item = self._event_queue.get_nowait()
-                drained += 1
-                if isinstance(item, _EOF):
-                    # Don't lose EOF — put it back for _read_until_result
-                    await self._event_queue.put(item)
-                    break
-            except asyncio.QueueEmpty:
-                break
-        if drained:
-            # Should not happen: _watch_orphan_turns picks up orphan turns.
-            # If this shows up in the log, some turn lost its events.
-            logger.warning("Drained %d pending queue items (lost turn output?)", drained)
-
     def has_pending_events(self) -> bool:
-        """Check if there are pending events in the queue (from mid-turn injections)."""
+        """True if a turn has begun that nobody reads yet, e.g. one that Claude started itself."""
         return not self._event_queue.empty()
 
-    async def read_pending_turn(self) -> AsyncIterator[RunnerEvent]:
-        """Yield events from a pending turn (injected mid-turn). Reads until RESULT or empty."""
-        async for event in self._read_until_result():
-            yield event
+    def read_pending_turn(self) -> AsyncIterator[RunnerEvent]:
+        """Yield events of a turn that has begun without run(). Reads until RESULT."""
+        return self._read_until_result(self._event_queue)
 
     async def run(self, prompt: str) -> AsyncIterator[RunnerEvent]:
         """Send prompt and yield events until turn completes (RESULT).
+
+        If Claude has just started a turn itself, that turn comes first, from its
+        beginning. It takes the prompt in, or wait_for_follow_up() reports another one.
 
         The SDK client is kept connected after RESULT for subsequent calls.
         If the process died, a new client is started automatically.
         Caller manages is_processing flag.
         """
+        generation = self._generation
         try:
             await self._ensure_process()
-            await self._drain_pending()
+            if generation != self._generation:
+                return  # cancelled while Claude was starting
+            queue = self._event_queue
             await self._send_prompt(prompt)
-            async for event in self._read_until_result():
+            async for event in self._read_until_result(queue):
                 yield event
 
         except (BrokenPipeError, ConnectionResetError, CLIConnectionError) as e:
             logger.error("Claude SDK connection error: %s", e)
-            yield RunnerEvent(
-                type=EventType.TEXT_DELTA,
-                text=f"\n❌ Process error: {e}",
-            )
-
-        finally:
-            if not self.process_alive:
-                self._connected = False
-                self._client = None
+            for event in _error_events(f"Process error: {e}"):
+                yield event
 
     async def inject(self, prompt: str) -> None:
         """Send a message to the running client mid-turn.
 
-        The CLI queues it and processes after the current turn.
-        Orphaned turn events are safely consumed by the background
-        reader into the queue and drained on the next run() call.
+        Claude takes it in at the next step of the running turn, or else
+        starts another turn for it, see wait_for_follow_up().
         """
         if not self.process_alive or self._client is None:
             raise RuntimeError("Cannot inject: process not alive")
         await self._send_prompt(prompt)
         logger.info("Injected mid-turn message (%d chars)", len(prompt))
 
-    async def _cleanup_reader(self):
-        """Cancel and await the background reader task."""
-        if self._reader_task and not self._reader_task.done():
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-        self._reader_task = None
-
     async def cancel(self) -> None:
         """Stop the running turn and disconnect using the public SDK API."""
-        if self._client is None and not self._connected:
-            self.clear_background_tasks()
-            return
-        await self._cleanup_reader()
-        client = self._client
-        try:
-            if client is not None:
-                try:
-                    await asyncio.wait_for(client.interrupt(), timeout=2.0)
-                except Exception as e:
-                    logger.debug("Ignoring interrupt error during cancel: %s", e)
-                try:
-                    await client.disconnect()
-                except Exception as e:
-                    logger.debug("Ignoring disconnect error during cancel: %s", e)
-        finally:
-            if self._header_proxy:
-                self._header_proxy.clear()
-            while not self._event_queue.empty():
-                try:
-                    self._event_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-            await self._event_queue.put(_Cancelled())
-            self.clear_background_tasks()
-            self.is_processing = False
-            self._connected = False
-            self._client = None
-            self._mcp_fingerprint = ""
+        await self._shut_down(interrupt=True)
 
     async def stop(self) -> None:
         """Gracefully disconnect the SDK client."""
-        if self._client is None and not self._connected:
-            if self._header_proxy:
-                self._header_proxy.clear()
-            self.clear_background_tasks()
-            self._client = None
-            self._mcp_fingerprint = ""
-            return
-        client = self._client
-        try:
-            if client is not None:
-                await client.disconnect()
-        except Exception as e:
-            logger.debug("Error during stop(): %s", e)
-        finally:
-            await self._cleanup_reader()
-            if self._header_proxy:
-                self._header_proxy.clear()
-            self.clear_background_tasks()
+        # In the middle of a turn Claude would ignore the disconnect for 5 s
+        await self._shut_down(interrupt=self.is_processing)
+
+    async def _shut_down(self, *, interrupt: bool) -> None:
+        was_processing = self.is_processing
+        self._generation += 1
+        await self._dispose(*self._detach(), interrupt=interrupt)
+        if was_processing:  # else a turn may have begun meanwhile, with a process of its own
             self.is_processing = False
-            self._connected = False
-            self._client = None
-            self._mcp_fingerprint = ""

@@ -158,6 +158,12 @@ class TestRestartResumePersistence:
         bot._new_stream = lambda *a, **kw: failing_stream
         bot._app.bot.send_message = AsyncMock(side_effect=TimedOut("Still timed out"))
 
+        async def fake_run(prompt):
+            for event in ():
+                yield event
+
+        main_chat.runner.run = fake_run
+
         ctx = SimpleNamespace(bot=bot._app.bot)
         await bot._process_buffer(ctx, main_chat)
 

@@ -3,7 +3,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import socket
+from collections.abc import Callable
 
 import httpx
 import uvicorn
@@ -35,6 +37,21 @@ _HOP_BY_HOP_RESP = frozenset({
 })
 
 
+# The CLI writes the model first, so a body of several MB need not be parsed
+_MODEL_FIRST = re.compile(rb'\s*\{\s*"model"\s*:\s*"([^"\\]+)"')
+_HAS_TOOLS = re.compile(rb'"tools"\s*:\s*\[\s*\{')
+
+
+def _requested_model(body: bytes) -> str:
+    match = _MODEL_FIRST.match(body)
+    if match:
+        return match[1].decode("utf-8", "replace")
+    try:
+        return str(json.loads(body).get("model") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
 class _NoSignalsServer(uvicorn.Server):
     """Uvicorn server that does not override the host process's signal handlers."""
 
@@ -44,12 +61,23 @@ class _NoSignalsServer(uvicorn.Server):
 
 
 class HeaderCaptureProxy:
-    """Loopback forwarding proxy that records x-routed-model from upstream headers."""
+    """Loopback forwarding proxy that records which models answer (x-routed-model from upstream).
 
-    def __init__(self, upstream_url: str, header_name: str = "x-routed-model"):
+    Only requests of the main conversation count. Subagents and background helpers
+    (titles, summaries) use the same address, but do not write the answer.
+    """
+
+    def __init__(
+        self,
+        upstream_url: str,
+        header_name: str = "x-routed-model",
+        on_model: Callable[[str], None] | None = None,
+    ):
         self.upstream_url = upstream_url.rstrip("/")
         self.header_name = header_name.lower()
-        self.last_routed_model: str | None = None
+        self.main_model: str = ""  # what the main conversation asks for, "" while unknown
+        self._on_model = on_model  # called with the model's name when its answer begins
+        self._models: dict[str, int] = {}  # answers per model, in order of first use
         self.port: int | None = None
         self._client: httpx.AsyncClient | None = None
         self._server: _NoSignalsServer | None = None
@@ -62,13 +90,30 @@ class HeaderCaptureProxy:
             raise RuntimeError("Proxy is not started")
         return f"http://127.0.0.1:{self.port}"
 
-    def consume_last_routed_model(self) -> str | None:
-        model = self.last_routed_model
-        self.last_routed_model = None
-        return model
+    def take_models(self) -> str:
+        """Models that answered since the last call, e.g. "strong ×9 → weak ×3", or just the name of one."""
+        models, self._models = self._models, {}
+        if len(models) == 1:
+            return next(iter(models))
+        return " → ".join(f"{model} ×{count}" for model, count in models.items())
 
-    def clear(self) -> None:
-        self.last_routed_model = None
+    def _is_main_request(self, scope, body: bytes) -> bool:
+        if not scope["path"].endswith("/messages"):  # e.g. count_tokens
+            return False
+        if any(name == b"x-claude-code-agent-id" for name, _ in scope["headers"]):
+            return False
+        if self.main_model:
+            return _requested_model(body) == self.main_model
+        return bool(_HAS_TOOLS.search(body))
+
+    def _record_model(self, scope, body: bytes, resp: httpx.Response) -> None:
+        model = resp.headers.get(self.header_name, "").strip()
+        # An error is retried, maybe with another model
+        if resp.status_code >= 400 or not model or model == "unknown" or not self._is_main_request(scope, body):
+            return
+        self._models[model] = self._models.get(model, 0) + 1
+        if self._on_model:
+            self._on_model(model)
 
     async def start(self) -> str:
         if self._serve_task and not self._serve_task.done():
@@ -102,45 +147,49 @@ class HeaderCaptureProxy:
             name=f"header-proxy-{self.port}",
         )
 
-        for _ in range(200):
-            if self._server.started:
-                break
-            if self._serve_task.done():
-                exc = self._serve_task.exception()
-                raise RuntimeError(f"HeaderCaptureProxy failed to start: {exc}")
-            await asyncio.sleep(0.01)
+        try:
+            for _ in range(200):
+                if self._server.started:
+                    break
+                if self._serve_task.done():
+                    exc = self._serve_task.exception()
+                    raise RuntimeError(f"HeaderCaptureProxy failed to start: {exc}")
+                await asyncio.sleep(0.01)
+        except BaseException:
+            await self.stop()
+            raise
 
         logger.info("HeaderCaptureProxy listening on %s -> %s", self.base_url, self.upstream_url)
         return self.base_url
 
     async def stop(self) -> None:
-        if self._server:
-            self._server.should_exit = True
-        if self._serve_task:
-            try:
-                await asyncio.wait_for(self._serve_task, timeout=3.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                self._serve_task.cancel()
-            except Exception:
-                pass
-        self._serve_task = None
-        self._server = None
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-        self.port = None
-        self.last_routed_model = None
+        """Close the port and drop requests in flight. Safe to call twice."""
+        server, serve_task, sock, client = self._server, self._serve_task, self._sock, self._client
+        self._server = self._serve_task = self._sock = self._client = self.port = None
+        # Not uvicorn's own shutdown: it waits for open requests, and a model can take minutes to answer
+        tasks = [serve_task] if serve_task else []
+        if server:
+            tasks += server.server_state.tasks
+            for listener in getattr(server, "servers", []):
+                listener.close()
+            for connection in list(server.server_state.connections):
+                connection.transport.abort()
+        if sock:
+            sock.close()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=1.0)
+        if client:
+            await client.aclose()
 
     async def _asgi_app(self, scope, receive, send) -> None:
         if scope["type"] != "http":
             return
+        with contextlib.suppress(asyncio.CancelledError):  # stop(): nobody waits for the answer any more
+            await self._forward(scope, receive, send)
 
+    async def _forward(self, scope, receive, send) -> None:
         chunks: list[bytes] = []
         while True:
             message = await receive()
@@ -178,13 +227,7 @@ class HeaderCaptureProxy:
                 content=req_body,
                 timeout=timeout,
             ) as resp:
-                if resp.status_code < 400:
-                    val = resp.headers.get(self.header_name)
-                    if val:
-                        cleaned = val.strip()
-                        if cleaned and cleaned != "unknown":
-                            self.last_routed_model = cleaned
-
+                self._record_model(scope, req_body, resp)
                 resp_headers = [
                     (k, v)
                     for k, v in resp.headers.raw

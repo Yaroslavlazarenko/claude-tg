@@ -154,7 +154,7 @@ class TestStreamParser:
             "compact_metadata": {"trigger": "manual", "pre_tokens": 15000, "post_tokens": 3000},
         })
         assert event is not None
-        assert event.type == EventType.TEXT_DELTA
+        assert event.type == EventType.NOTICE
         assert "15,000" in event.text and "3,000" in event.text
 
 
@@ -163,32 +163,6 @@ class TestEventQueue:
 
     def _make_runner(self) -> ClaudeRunner:
         return ClaudeRunner("/tmp")
-
-    @pytest.mark.asyncio
-    async def test_drain_pending_empty_queue(self):
-        runner = self._make_runner()
-        await runner._drain_pending()
-        assert runner._event_queue.empty()
-
-    @pytest.mark.asyncio
-    async def test_drain_pending_clears_events(self):
-        runner = self._make_runner()
-        await runner._event_queue.put(RunnerEvent(type=EventType.TEXT_DELTA, text="x"))
-        await runner._event_queue.put(RunnerEvent(type=EventType.RESULT, session_id="s1"))
-        await runner._drain_pending()
-        assert runner._event_queue.empty()
-
-    @pytest.mark.asyncio
-    async def test_drain_pending_preserves_eof(self):
-        runner = self._make_runner()
-        await runner._event_queue.put(RunnerEvent(type=EventType.TEXT_DELTA, text="x"))
-        await runner._event_queue.put(_EOF(stderr="died", returncode=1))
-        await runner._drain_pending()
-        # EOF should be back in queue
-        assert not runner._event_queue.empty()
-        item = runner._event_queue.get_nowait()
-        assert isinstance(item, _EOF)
-        assert item.stderr == "died"
 
     @pytest.mark.asyncio
     async def test_read_until_result_stops_at_result(self):
@@ -217,8 +191,8 @@ class TestEventQueue:
         async for e in runner._read_until_result():
             events.append(e)
 
-        assert len(events) == 1
-        assert "something broke" in events[0].text
+        assert [e.type for e in events] == [EventType.TEXT_BLOCK, EventType.TEXT_DELTA]
+        assert "something broke" in events[1].text
 
     @pytest.mark.asyncio
     async def test_read_until_result_handles_eof_clean(self):
@@ -231,9 +205,9 @@ class TestEventQueue:
 
         # Notify even on a clean exit (rc=0) without output, otherwise the user is
         # stuck on a "Thinking…" that silently disappears (behaviour since v0.7.4).
-        assert len(events) == 1
-        assert "without response" in events[0].text
-        assert "rc=0" in events[0].text
+        assert [e.type for e in events] == [EventType.TEXT_BLOCK, EventType.TEXT_DELTA]
+        assert "without response" in events[1].text
+        assert "rc=0" in events[1].text
 
     @pytest.mark.asyncio
     async def test_read_until_result_handles_error(self):
@@ -244,8 +218,8 @@ class TestEventQueue:
         async for e in runner._read_until_result():
             events.append(e)
 
-        assert len(events) == 1
-        assert "reader crash" in events[0].text
+        assert [e.type for e in events] == [EventType.TEXT_BLOCK, EventType.TEXT_DELTA]
+        assert "reader crash" in events[1].text
 
     @pytest.mark.asyncio
     async def test_multiple_results_only_first_consumed(self):
@@ -266,7 +240,7 @@ class TestEventQueue:
         assert events[0].text == "turn1"
         assert events[1].type == EventType.RESULT
 
-        # Turn 2 events still in queue — will be drained next run()
+        # Turn 2 events still in queue — will be delivered as a turn of its own
         assert not runner._event_queue.empty()
         remaining = []
         while not runner._event_queue.empty():
@@ -341,7 +315,7 @@ class TestEventQueue:
                 data={"compact_metadata": {"pre_tokens": 50000, "post_tokens": 12000}},
             )
         )
-        assert ev is not None and ev.type == EventType.TEXT_DELTA and "50,000" in ev.text
+        assert ev is not None and ev.type == EventType.NOTICE and "50,000" in ev.text
 
         # Non-streaming fallback via AssistantMessage
         ev = parser.parse_sdk(AssistantMessage(content=[TextBlock(text="Fallback reply")], model="m"))
