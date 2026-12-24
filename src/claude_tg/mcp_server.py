@@ -399,11 +399,23 @@ def _task_api_request_sync(method: str, path: str, payload: dict | None = None, 
 
 
 @mcp.tool()
-async def create_task(title: str, prompt: str, work_dir: str = "") -> str:
-    """Create a new parallel Task (Telegram forum topic with its own Claude Code session) and start it immediately."""
+async def create_task(
+    title: str,
+    prompt: str,
+    work_dir: str = "",
+    fork_from_main: bool = False,
+) -> str:
+    """Create a new parallel Task (Telegram forum topic with its own Claude Code session) and start it immediately.
+
+    fork_from_main=False (default): start a fresh, independent session for self-contained tasks.
+    fork_from_main=True: fork the current General session so the task inherits warm context/prompt cache
+    (use when spinning off an active discussion from General into a dedicated topic).
+    """
     payload: dict = {"title": title, "prompt": prompt}
     if work_dir:
         payload["work_dir"] = work_dir
+    if fork_from_main:
+        payload["fork_from_main"] = True
     cid = _env_chat_id()
     if cid and cid < 0:
         payload["chat_id"] = cid

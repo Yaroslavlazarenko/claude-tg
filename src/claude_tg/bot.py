@@ -1955,6 +1955,7 @@ class ClaudeTelegramBot:
         *,
         chat_id: int | None = None,
         work_dir: str | None = None,
+        fork_from_main: bool = False,
     ) -> dict:
         if not self._app:
             raise RuntimeError("Bot application not initialized")
@@ -1986,6 +1987,12 @@ class ClaudeTelegramBot:
             title=clean_title,
             work_dir=resolved_dir,
         )
+        if fork_from_main:
+            main_chat = self._chats.get(cid)
+            if main_chat and main_chat.runner.session_id:
+                task.runner.session_id = main_chat.runner.session_id
+                task.runner.fork_session = True
+                task.record_event("FORK", f"from main session {main_chat.runner.session_id}")
         self._tasks[(cid, tid)] = task
         self._save_tasks_state()
 
@@ -2180,6 +2187,7 @@ class ClaudeTelegramBot:
                             prompt=str(payload.get("prompt") or ""),
                             chat_id=payload.get("chat_id"),
                             work_dir=payload.get("work_dir"),
+                            fork_from_main=bool(payload.get("fork_from_main", False)),
                         )
                         await self._send_http_json(writer, "200 OK", task)
                         return

@@ -426,7 +426,8 @@ class ClaudeRunner:
     def __init__(self, work_dir: str, model: str | None = None, max_budget: float | None = None,
                  effort: str | None = None, ultracode: bool = False,
                  env_overrides: dict[str, str] | None = None,
-                 session_state_path: Path | None = None):
+                 session_state_path: Path | None = None,
+                 fork_session: bool = False):
         self.work_dir = work_dir
         self.model = model
         self.max_budget = max_budget
@@ -437,6 +438,7 @@ class ClaudeRunner:
         self.env_overrides: dict[str, str] = dict(env_overrides or {})
         self.session_state_path: Path | None = Path(session_state_path) if session_state_path else None
         self.session_id: str | None = self._load_persisted_session()
+        self.fork_session: bool = bool(fork_session)
         self._client: ClaudeSDKClient | None = None
         self._connected: bool = False
         self.is_processing = False
@@ -503,6 +505,7 @@ class ClaudeRunner:
 
     def clear_session(self):
         self.session_id = None
+        self.fork_session = False
         self._clear_persisted_session()
 
     async def _ensure_process(self):
@@ -584,6 +587,7 @@ class ClaudeRunner:
             settings='{"ultracode": true}' if self.ultracode else None,
             max_budget_usd=self.max_budget if self.max_budget else None,
             resume=self.session_id or None,
+            fork_session=bool(self.fork_session and self.session_id),
             env=proc_env,
             stderr=self._on_stderr_line,
         )
@@ -614,7 +618,11 @@ class ClaudeRunner:
         await client.connect()
         self._client = client
         self._connected = True
-        logger.info("Started Claude SDK client (resume=%s)", self.session_id or "new")
+        logger.info(
+            "Started Claude SDK client (resume=%s, fork_session=%s)",
+            self.session_id or "new",
+            bool(options.fork_session),
+        )
 
         self._reader_task = asyncio.create_task(
             self._message_reader(), name="sdk-reader"
@@ -652,6 +660,7 @@ class ClaudeRunner:
                     if event.session_id and event.type in (EventType.INIT, EventType.RESULT):
                         if event.session_id != self.session_id:
                             self.session_id = event.session_id
+                            self.fork_session = False
                             self._save_persisted_session(event.session_id)
                     if event.type == EventType.RESULT and not event.model and self._header_proxy:
                         event.model = self._header_proxy.consume_last_routed_model() or ""

@@ -369,3 +369,94 @@ class TestConfigAndOutOfBoxFixes:
         with pytest.raises(PermissionError, match="can_manage_topics"):
             await bot.create_task("No rights", "Should fail cleanly")
 
+
+class TestForkFromMain:
+    @pytest.mark.asyncio
+    async def test_fork_from_main_sets_resume_and_fork_session(self, tmp_path):
+        import json
+
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._get_chat(-1005641124418)
+        main_chat.runner.session_id = "main-sid-123"
+
+        await bot.create_task("Forked task", "Continue discussion", fork_from_main=True)
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+        assert task.runner.session_id == "main-sid-123"
+        assert task.runner.fork_session is True
+        # Parent session_id must not be persisted to task's session file or tasks.json
+        assert task.runner.session_state_path is not None
+        assert not task.runner.session_state_path.exists()
+        saved_tasks = json.loads(bot._tasks_state_path.read_text(encoding="utf-8"))
+        assert "session_id" not in saved_tasks[0]
+
+        options = await task.runner._build_options()
+        assert options.resume == "main-sid-123"
+        assert options.fork_session is True
+
+    @pytest.mark.asyncio
+    async def test_create_task_default_does_not_fork(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._get_chat(-1005641124418)
+        main_chat.runner.session_id = "main-sid-123"
+
+        await bot.create_task("Independent task", "Fresh start")
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+        assert task.runner.session_id is None
+        assert task.runner.fork_session is False
+
+        options = await task.runner._build_options()
+        assert options.resume is None
+        assert options.fork_session is False
+
+    @pytest.mark.asyncio
+    async def test_fork_resets_flag_and_persists_new_session_id(self, tmp_path):
+        import json
+        from claude_agent_sdk import SystemMessage
+
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._get_chat(-1005641124418)
+        main_chat.runner.session_id = "main-sid-123"
+
+        await bot.create_task("Forked task", "Continue discussion", fork_from_main=True)
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+
+        async def _fake_messages():
+            yield SystemMessage(subtype="init", data={"session_id": "fork-sid-456"})
+
+        task.runner._client = SimpleNamespace(receive_messages=_fake_messages)
+        task.runner._connected = True
+        await task.runner._message_reader()
+
+        assert task.runner.session_id == "fork-sid-456"
+        assert task.runner.fork_session is False
+        assert task.runner.session_state_path.exists()
+        saved = json.loads(task.runner.session_state_path.read_text(encoding="utf-8"))
+        assert saved["session_id"] == "fork-sid-456"
+
+        options_after = await task.runner._build_options()
+        assert options_after.resume == "fork-sid-456"
+        assert options_after.fork_session is False
+
+    @pytest.mark.asyncio
+    async def test_fork_from_main_without_main_session_starts_clean(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        main_chat = bot._get_chat(-1005641124418)
+        assert main_chat.runner.session_id is None
+
+        await bot.create_task("Forked empty", "Start clean", fork_from_main=True)
+        task = bot._find_task(77, chat_id=-1005641124418)
+        assert task is not None
+        assert task.runner.session_id is None
+        assert task.runner.fork_session is False
+
+        options = await task.runner._build_options()
+        assert options.resume is None
+        assert options.fork_session is False
+
