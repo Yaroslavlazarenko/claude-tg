@@ -218,6 +218,254 @@ def _format_forward_origin(message) -> str | None:
     return None
 
 
+_REPLY_TEXT_MAX_CHARS = 1500
+_REPLY_PARENT_WITH_QUOTE_MAX_CHARS = 400
+_QUOTE_TEXT_MAX_CHARS = 1500
+
+
+def _truncate_reply_text(text: str, limit: int) -> str:
+    clean = (text or "").strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit].rstrip() + "…"
+
+
+def _format_user_label(user) -> str:
+    name = getattr(user, "full_name", None) or getattr(user, "first_name", None) or ""
+    username = getattr(user, "username", None)
+    if name and username:
+        return f"{name} (@{username})"
+    if name:
+        return name
+    if username:
+        return f"@{username}"
+    return "user"
+
+
+def _format_origin_label(origin) -> str:
+    if origin is None:
+        return "external chat"
+    t = getattr(origin, "type", None)
+    if t == MessageOriginType.USER:
+        u = getattr(origin, "sender_user", None)
+        return _format_user_label(u) if u is not None else "user"
+    if t == MessageOriginType.HIDDEN_USER:
+        return getattr(origin, "sender_user_name", None) or "hidden user"
+    if t == MessageOriginType.CHAT:
+        c = getattr(origin, "sender_chat", None)
+        if c is None:
+            return "chat"
+        title = getattr(c, "title", None)
+        username = getattr(c, "username", None)
+        if title:
+            return f"chat «{title}»"
+        if username:
+            return f"@{username}"
+        return "chat"
+    if t == MessageOriginType.CHANNEL:
+        c = getattr(origin, "chat", None)
+        if c is None:
+            return "channel"
+        title = getattr(c, "title", None) or getattr(c, "username", None) or "channel"
+        username = getattr(c, "username", None)
+        mid = getattr(origin, "message_id", None)
+        if username and mid:
+            return f"channel «{title}» (https://t.me/{username}/{mid})"
+        return f"channel «{title}»"
+    return "external chat"
+
+
+def _format_reply_sender(reply_msg, *, bot_id: int | None = None) -> str:
+    from_user = getattr(reply_msg, "from_user", None)
+    if from_user is not None:
+        uid = getattr(from_user, "id", None)
+        is_bot = bool(getattr(from_user, "is_bot", False))
+        if isinstance(bot_id, int) and not isinstance(bot_id, bool):
+            if uid == bot_id:
+                return "your previous message"
+        elif is_bot:
+            return "your previous message"
+        label = _format_user_label(from_user)
+        if label == "user" and is_bot:
+            return "bot"
+        return label
+    sender_chat = getattr(reply_msg, "sender_chat", None)
+    if sender_chat is not None:
+        title = getattr(sender_chat, "title", None)
+        username = getattr(sender_chat, "username", None)
+        if title and username:
+            return f"{title} (@{username})"
+        if title:
+            return title
+        if username:
+            return f"@{username}"
+        return "chat"
+    return "message"
+
+
+def _describe_message_media(obj) -> list[str]:
+    if obj is None:
+        return []
+    items: list[str] = []
+    if getattr(obj, "photo", None):
+        items.append("photo")
+    animation = getattr(obj, "animation", None)
+    if animation is not None:
+        fname = getattr(animation, "file_name", None)
+        items.append(f"animation/GIF: {fname}" if fname else "animation/GIF")
+    doc = getattr(obj, "document", None)
+    if doc is not None and animation is None:
+        fname = getattr(doc, "file_name", None)
+        items.append(f"document: {fname}" if fname else "document")
+    voice = getattr(obj, "voice", None)
+    if voice is not None:
+        dur = getattr(voice, "duration", None)
+        items.append(f"voice, {dur}s" if isinstance(dur, int) and dur > 0 else "voice")
+    audio = getattr(obj, "audio", None)
+    if audio is not None:
+        hint_parts = [p for p in (getattr(audio, "performer", None), getattr(audio, "title", None)) if p]
+        hint = " — ".join(hint_parts) or getattr(audio, "file_name", None)
+        items.append(f"audio: {hint}" if hint else "audio")
+    video = getattr(obj, "video", None)
+    if video is not None:
+        fname = getattr(video, "file_name", None)
+        items.append(f"video: {fname}" if fname else "video")
+    if getattr(obj, "video_note", None) is not None:
+        items.append("video note")
+    sticker = getattr(obj, "sticker", None)
+    if sticker is not None:
+        emoji = getattr(sticker, "emoji", None)
+        items.append(f"sticker {emoji}" if emoji else "sticker")
+    poll = getattr(obj, "poll", None)
+    if poll is not None:
+        q = getattr(poll, "question", None)
+        items.append(f"poll: {q}" if q else "poll")
+    venue = getattr(obj, "venue", None)
+    if venue is not None:
+        vt = " · ".join(x for x in (getattr(venue, "title", None), getattr(venue, "address", None)) if x)
+        items.append(f"venue: {vt}" if vt else "venue")
+    elif getattr(obj, "location", None) is not None:
+        loc = obj.location
+        lat = getattr(loc, "latitude", None)
+        lon = getattr(loc, "longitude", None)
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            items.append(f"location {lat:.5f},{lon:.5f}")
+        else:
+            items.append("location")
+    contact = getattr(obj, "contact", None)
+    if contact is not None:
+        cname = " ".join(p for p in (getattr(contact, "first_name", None), getattr(contact, "last_name", None)) if p)
+        items.append(f"contact: {cname}" if cname else "contact")
+    if getattr(obj, "story", None) is not None:
+        items.append("story")
+    if getattr(obj, "paid_media", None) is not None:
+        items.append("paid media")
+    checklist = getattr(obj, "checklist", None)
+    if checklist is not None:
+        title = getattr(checklist, "title", None)
+        items.append(f"checklist: {title}" if title else "checklist")
+    lpo = getattr(obj, "link_preview_options", None)
+    if lpo is not None:
+        url = getattr(lpo, "url", None)
+        if isinstance(url, str) and url.strip():
+            items.append(f"link: {url.strip()}")
+    return items
+
+
+def _is_implicit_topic_parent(message, reply_msg, *, has_quote: bool, has_external: bool) -> bool:
+    """Return True if reply_to_message is Telegram's implicit forum-topic root service message."""
+    if reply_msg is None:
+        return False
+    is_topic_service = any(
+        getattr(reply_msg, attr, None) is not None
+        for attr in (
+            "forum_topic_created",
+            "general_forum_topic_hidden",
+            "general_forum_topic_unhidden",
+            "forum_topic_closed",
+            "forum_topic_reopened",
+        )
+    )
+    thread_id = getattr(message, "message_thread_id", None)
+    reply_id = getattr(reply_msg, "message_id", None)
+    is_thread_root = (
+        isinstance(thread_id, int)
+        and not isinstance(thread_id, bool)
+        and isinstance(reply_id, int)
+        and not isinstance(reply_id, bool)
+        and reply_id == thread_id
+    )
+    if not (is_topic_service or is_thread_root):
+        return False
+    # If this message is an external_reply, Telegram's topic parent is still implicit.
+    if has_external:
+        return True
+    # Otherwise, skip the implicit topic root unless the user explicitly quoted it.
+    return not has_quote
+
+
+def _format_reply_context(message, *, bot_id: int | None = None) -> str | None:
+    """Extract reply_to_message, quote (TextQuote), and external_reply context.
+
+    Returns a bracketed prefix string for Claude, or None if the message is not
+    a reply/quote (ignoring Telegram's implicit forum-topic parent pseudo-reply).
+    """
+    if message is None:
+        return None
+
+    quote_obj = getattr(message, "quote", None)
+    raw_quote = getattr(quote_obj, "text", None) if quote_obj is not None else None
+    quote_clean = raw_quote.strip() if isinstance(raw_quote, str) and raw_quote.strip() else ""
+    quote_text = _truncate_reply_text(quote_clean, _QUOTE_TEXT_MAX_CHARS) if quote_clean else ""
+
+    ext_reply = getattr(message, "external_reply", None)
+    reply_msg = getattr(message, "reply_to_message", None)
+    if _is_implicit_topic_parent(
+        message,
+        reply_msg,
+        has_quote=bool(quote_text),
+        has_external=ext_reply is not None,
+    ):
+        reply_msg = None
+
+    if reply_msg is None and ext_reply is None and not quote_text:
+        return None
+
+    sections: list[str] = []
+    if ext_reply is not None:
+        origin_label = _format_origin_label(getattr(ext_reply, "origin", None))
+        media_items = _describe_message_media(ext_reply)
+        media_suffix = f" ({', '.join(media_items)})" if media_items else ""
+        sections.append(f"[Replying to external message from {origin_label}{media_suffix}]")
+    elif reply_msg is not None:
+        sender = _format_reply_sender(reply_msg, bot_id=bot_id)
+        media_items = _describe_message_media(reply_msg)
+        media_suffix = f" ({', '.join(media_items)})" if media_items else ""
+        raw_parent = (
+            getattr(reply_msg, "text", None)
+            or getattr(reply_msg, "caption", None)
+            or _extract_rich_text(reply_msg)
+            or ""
+        )
+        parent_clean = raw_parent.strip() if isinstance(raw_parent, str) else ""
+        if quote_text:
+            if not parent_clean or parent_clean == quote_clean:
+                sections.append(f"[Replying to {sender}{media_suffix}]")
+            else:
+                parent_brief = _truncate_reply_text(parent_clean, _REPLY_PARENT_WITH_QUOTE_MAX_CHARS)
+                sections.append(f"[Replying to {sender}{media_suffix}: {parent_brief}]")
+        elif parent_clean:
+            parent_text = _truncate_reply_text(parent_clean, _REPLY_TEXT_MAX_CHARS)
+            sections.append(f"[Replying to {sender}{media_suffix}:\n{parent_text}]")
+        else:
+            sections.append(f"[Replying to {sender}{media_suffix}]")
+
+    if quote_text:
+        sections.append(f'[Quoted excerpt: "{quote_text}"]')
+
+    return "\n".join(sections)
+
+
 def _extract_rich_blocks(node) -> list[str]:
     """Recursively collect plain text from structured rich_message payloads."""
     out: list[str] = []
@@ -484,6 +732,7 @@ class ClaudeTelegramBot:
         self._restart_resume_task: asyncio.Task | None = None
         self._shutting_down: bool = False
         self._bot_username: str = ""
+        self._bot_id: int | None = None
         self._has_topics_enabled: bool | None = None
         self._allows_users_to_create_topics: bool | None = None
 
@@ -1715,6 +1964,13 @@ class ClaudeTelegramBot:
 
     # --- Message handling ---
 
+    def _reply_context(self, message, context: ContextTypes.DEFAULT_TYPE | None = None) -> str | None:
+        bot_obj = getattr(context, "bot", None) if context is not None else None
+        bot_id = getattr(bot_obj, "id", None)
+        if not isinstance(bot_id, int) or isinstance(bot_id, bool):
+            bot_id = getattr(self, "_bot_id", None)
+        return _format_reply_context(message, bot_id=bot_id)
+
     async def _ingest_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession, text: str, *, is_rich: bool = False):
         # Check if we're waiting for text input for ask_user_with_buttons "Other"
         if chat.waiting_text_for_askq:
@@ -1733,14 +1989,17 @@ class ClaudeTelegramBot:
                     pass
 
         fwd = _format_forward_origin(update.message)
+        reply_ctx = self._reply_context(update.message, context)
         if is_rich:
             rich = (getattr(update.message, "api_kwargs", None) or {}).get("rich_message")
             keys = sorted(rich.keys()) if isinstance(rich, dict) else type(rich).__name__
-            logger.info(f"rich msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}, keys={keys}")
+            logger.info(f"rich msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}, reply={bool(reply_ctx)}, keys={keys}")
         else:
-            logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}")
+            logger.info(f"text msg (chat={chat.chat_id}): len={len(text)}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
         if fwd:
             text = f"{fwd}:\n{text}"
+        if reply_ctx:
+            text = f"{reply_ctx}\n\n{text}"
         if chat.is_task and chat.status == "closed":
             chat.status = "working"
             chat.status_note = ""
@@ -1782,13 +2041,22 @@ class ClaudeTelegramBot:
         chat.buffer_photos.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
-        logger.info(f"photo msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        reply_ctx = self._reply_context(update.message, context)
+        logger.info(f"photo msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
         if fwd and caption:
-            chat.buffer.append(f"{fwd}:\n{caption}")
+            body = f"{fwd}:\n{caption}"
         elif fwd:
-            chat.buffer.append(f"{fwd} (фото без подписи)")
+            body = f"{fwd} (фото без подписи)"
         elif caption:
-            chat.buffer.append(caption)
+            body = caption
+        else:
+            body = ""
+        if reply_ctx and body:
+            chat.buffer.append(f"{reply_ctx}\n\n{body}")
+        elif reply_ctx:
+            chat.buffer.append(reply_ctx)
+        elif body:
+            chat.buffer.append(body)
         await self._schedule_debounce(context, chat)
 
     async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1807,13 +2075,22 @@ class ClaudeTelegramBot:
         chat.buffer_docs.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
-        logger.info(f"doc msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        reply_ctx = self._reply_context(update.message, context)
+        logger.info(f"doc msg (chat={chat.chat_id}): caption_len={len(caption or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
         if fwd and caption:
-            chat.buffer.append(f"{fwd}:\n{caption}")
+            body = f"{fwd}:\n{caption}"
         elif fwd:
-            chat.buffer.append(f"{fwd} (файл без подписи)")
+            body = f"{fwd} (файл без подписи)"
         elif caption:
-            chat.buffer.append(caption)
+            body = caption
+        else:
+            body = ""
+        if reply_ctx and body:
+            chat.buffer.append(f"{reply_ctx}\n\n{body}")
+        elif reply_ctx:
+            chat.buffer.append(reply_ctx)
+        elif body:
+            chat.buffer.append(body)
         await self._schedule_debounce(context, chat)
 
     async def handle_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1834,16 +2111,17 @@ class ClaudeTelegramBot:
         chat.buffer_docs.append(path)
         caption = update.message.caption
         fwd = _format_forward_origin(update.message)
+        reply_ctx = self._reply_context(update.message, context)
         hint_parts = [p for p in (getattr(audio, "performer", None), getattr(audio, "title", None)) if p]
         hint = " — ".join(hint_parts)
-        logger.info(f"audio msg (chat={chat.chat_id}): hint='{hint}', caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"audio msg (chat={chat.chat_id}): hint='{hint}', caption_len={len(caption or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
         note = "[аудиотрек]" + (f" {hint}" if hint else "")
         if fwd:
             note = f"{fwd} {note}"
-        if caption:
-            chat.buffer.append(f"{note}:\n{caption}")
-        else:
-            chat.buffer.append(note)
+        body = f"{note}:\n{caption}" if caption else note
+        if reply_ctx:
+            body = f"{reply_ctx}\n\n{body}"
+        chat.buffer.append(body)
         await self._schedule_debounce(context, chat)
 
     async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1857,10 +2135,13 @@ class ClaudeTelegramBot:
             ogg_path = await self.media.save_voice(update.message.voice, context.bot)
             text = await self.media.transcribe_voice(ogg_path, self.config.groq_api_key)
             fwd = _format_forward_origin(update.message)
-            logger.info(f"voice msg (chat={chat.chat_id}): text_len={len(text or '')}, fwd={bool(fwd)}")
+            reply_ctx = self._reply_context(update.message, context)
+            logger.info(f"voice msg (chat={chat.chat_id}): text_len={len(text or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
             if text:
                 if fwd:
                     text = f"{fwd}:\n{text}"
+                if reply_ctx:
+                    text = f"{reply_ctx}\n\n{text}"
                 chat.buffer.append(text)
                 await self._schedule_debounce(context, chat)
         except Exception as e:
@@ -1877,6 +2158,7 @@ class ClaudeTelegramBot:
         if msg is None:
             return
         fwd = _format_forward_origin(msg)
+        reply_ctx = self._reply_context(msg, context)
         kind = "unknown"
         if msg.video:
             kind = "video"
@@ -1905,14 +2187,17 @@ class ClaudeTelegramBot:
         elif msg.story:
             kind = "story"
         caption = msg.caption
-        logger.info(f"other msg (chat={chat.chat_id}): kind={kind}, caption_len={len(caption or '')}, fwd={bool(fwd)}")
+        logger.info(f"other msg (chat={chat.chat_id}): kind={kind}, caption_len={len(caption or '')}, fwd={bool(fwd)}, reply={bool(reply_ctx)}")
         parts = []
         if fwd:
             parts.append(fwd)
         parts.append(f"[{kind}]")
         if caption:
             parts.append(caption)
-        chat.buffer.append(" ".join(parts) if not caption else f"{' '.join(parts[:-1])}:\n{caption}")
+        body = " ".join(parts) if not caption else f"{' '.join(parts[:-1])}:\n{caption}"
+        if reply_ctx:
+            body = f"{reply_ctx}\n\n{body}"
+        chat.buffer.append(body)
         await self._schedule_debounce(context, chat)
 
     async def _schedule_debounce(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):
@@ -2602,6 +2887,9 @@ class ClaudeTelegramBot:
             return
         if not me:
             return
+        bot_id = getattr(me, "id", None)
+        if isinstance(bot_id, int) and not isinstance(bot_id, bool):
+            self._bot_id = bot_id
         username = getattr(me, "username", None)
         if isinstance(username, str):
             self._bot_username = username.lstrip("@").strip()
