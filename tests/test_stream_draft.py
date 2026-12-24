@@ -107,7 +107,7 @@ def test_rejected_drafts_fall_back_to_thinking_message():
         bot = FakeBot(reject_drafts=True)
         s = TelegramStream(bot, 42, update_interval=0)
         msg = await s.start()
-        assert msg is not None and bot.sent == ["⏳ Thinking..."]
+        assert msg is not None and bot.sent == ["⏳ Thinking…"]
         assert s.draft_mode is False
         await s.finalize()
     asyncio.run(run())

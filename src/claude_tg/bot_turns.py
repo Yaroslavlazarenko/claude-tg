@@ -71,6 +71,7 @@ class TurnsMixin:
                 stream.chat_id,
                 message_thread_id=getattr(stream, "message_thread_id", None),
                 work_dir=chat.work_dir,
+                in_background=lambda tool_id: any(t.tool_use_id == tool_id for t in chat.runner.background_tasks()),
             )
         turn = _Turn(chat, stream, subagents)
         helpers = [
