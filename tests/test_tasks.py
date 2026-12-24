@@ -299,6 +299,19 @@ class TestConfigAndOutOfBoxFixes:
         os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", None)
         os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
 
+    @pytest.mark.asyncio
+    async def test_task_build_options_includes_subagent_hint(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        task_chat = bot._get_chat(-1005641124418, thread_id=77)
+        options = await task_chat.runner._build_options()
+
+        append = options.system_prompt["append"]
+        assert "Telegram Forum Topic Task (thread_id=77)" in append
+        assert "subagents" in append
+        assert "`Agent`" in append
+        assert "`Explore`" in append
+        assert "set_task_status" in append
+
     def test_subagent_project_dir_is_dynamic(self):
         from pathlib import Path
         from claude_tg.subagent_stream import _project_dir
