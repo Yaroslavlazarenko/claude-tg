@@ -280,3 +280,18 @@ class TestEventQueue:
         await runner._event_queue.put(_Cancelled())
         events = [e async for e in runner._read_until_result()]
         assert events == []
+
+    def test_session_id_persists_and_clears(self, tmp_path):
+        state = tmp_path / "sessions" / "12345.json"
+        r1 = ClaudeRunner(work_dir=str(tmp_path), session_state_path=state)
+        assert r1.session_id is None
+        r1._save_persisted_session("sess-abc-123")
+        assert state.exists()
+
+        r2 = ClaudeRunner(work_dir=str(tmp_path), session_state_path=state)
+        assert r2.session_id == "sess-abc-123"
+
+        r2.clear_session()
+        assert r2.session_id is None
+        assert not state.exists()
+

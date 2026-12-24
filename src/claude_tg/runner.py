@@ -4,8 +4,10 @@ import json
 import logging
 import os
 import signal
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from typing import AsyncIterator
 
 from .header_proxy import HeaderCaptureProxy
@@ -273,7 +275,8 @@ class ClaudeRunner:
 
     def __init__(self, work_dir: str, model: str | None = None, max_budget: float | None = None,
                  effort: str | None = None, ultracode: bool = False,
-                 env_overrides: dict[str, str] | None = None):
+                 env_overrides: dict[str, str] | None = None,
+                 session_state_path: Path | None = None):
         self.work_dir = work_dir
         self.model = model
         self.max_budget = max_budget
@@ -282,7 +285,8 @@ class ClaudeRunner:
         # session settings key. Enabling it = xhigh effort + dynamic workflows.
         self.ultracode = ultracode
         self.env_overrides: dict[str, str] = dict(env_overrides or {})
-        self.session_id: str | None = None
+        self.session_state_path: Path | None = Path(session_state_path) if session_state_path else None
+        self.session_id: str | None = self._load_persisted_session()
         self.process: asyncio.subprocess.Process | None = None
         self.is_processing = False
         self._parser = StreamParser()
@@ -301,8 +305,45 @@ class ClaudeRunner:
         """True if the Claude subprocess is running."""
         return self.process is not None and self.process.returncode is None
 
+    def _load_persisted_session(self) -> str | None:
+        if not self.session_state_path or not self.session_state_path.exists():
+            return None
+        try:
+            data = json.loads(self.session_state_path.read_text(encoding="utf-8"))
+            sid = str(data.get("session_id") or "").strip()
+            if sid:
+                logger.info("Loaded persisted session_id=%s from %s", sid, self.session_state_path)
+                return sid
+        except Exception as e:
+            logger.warning("Failed to load session state from %s: %s", self.session_state_path, e)
+        return None
+
+    def _save_persisted_session(self, sid: str) -> None:
+        if not self.session_state_path or not sid:
+            return
+        try:
+            self.session_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.session_state_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"session_id": sid, "updated_at": time.time()}),
+                encoding="utf-8",
+            )
+            tmp.replace(self.session_state_path)
+        except Exception as e:
+            logger.warning("Failed to save session state to %s: %s", self.session_state_path, e)
+
+    def _clear_persisted_session(self) -> None:
+        if not self.session_state_path:
+            return
+        try:
+            if self.session_state_path.exists():
+                self.session_state_path.unlink()
+        except Exception as e:
+            logger.warning("Failed to remove session state %s: %s", self.session_state_path, e)
+
     def clear_session(self):
         self.session_id = None
+        self._clear_persisted_session()
 
     async def _ensure_process(self):
         """Start Claude process if not already running."""
@@ -451,7 +492,9 @@ class ClaudeRunner:
                         status = "error" if event.is_error else "ok"
                         logger.info("Tool result: %s (%s, %d chars)", event.tool_name, status, len(event.text))
                     if event.session_id and event.type in (EventType.INIT, EventType.RESULT):
-                        self.session_id = event.session_id
+                        if event.session_id != self.session_id:
+                            self.session_id = event.session_id
+                            self._save_persisted_session(event.session_id)
                     if event.type == EventType.RESULT and not event.model and self._header_proxy:
                         event.model = self._header_proxy.consume_last_routed_model() or ""
                     await self._event_queue.put(event)

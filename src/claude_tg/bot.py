@@ -196,11 +196,13 @@ class _ChatSession:
 
     def __init__(self, chat_id: int, config: Config):
         self.chat_id = chat_id
+        session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
         self.runner = ClaudeRunner(
             work_dir=config.work_dir,
             model=config.model,
             max_budget=config.max_budget,
             env_overrides={"TELEGRAM_CHAT_ID": str(chat_id)} if chat_id else None,
+            session_state_path=session_state_path,
         )
         self.stream: TelegramStream | None = None
         self.last_activity: float = time.time()
