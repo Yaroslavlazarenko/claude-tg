@@ -7,7 +7,6 @@ goes back to the previous set if the bot does not come up with it.
 import asyncio
 import contextlib
 import hashlib
-import importlib.util
 import json
 import logging
 import os
@@ -314,20 +313,6 @@ async def verify_update(check: UpdateCheck, work_dir: str) -> VerifiedUpdate:
         raise UpdatePostponed(short_reason(f"{type(e).__name__}: {e}")) from e
     finally:
         await asyncio.to_thread(remove_trial, work_dir)
-
-
-async def drop_cached_versions(package: str = DEFAULT_PACKAGE) -> None:
-    """Remove all versions of the SDK from uv's cache: 300 MB each, and uv keeps them forever."""
-    uv = find_uv_binary()
-    sdk = importlib.util.find_spec(package.replace("-", "_"))
-    # In uv's symlink mode the installed files are links into the cache
-    if not uv or not sdk or Path(sdk.origin).is_symlink():
-        return
-    try:
-        # Waits while another uv process uses the cache
-        await _run_cmd([uv, "cache", "clean", "--quiet", package], timeout=30)
-    except OSError as e:
-        logger.info("Could not clean the cache of uv: %s", type(e).__name__)
 
 
 # --- Install for the bot ---

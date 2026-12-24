@@ -405,31 +405,6 @@ class TestApplyUpdate:
         assert UpdateGuard(tmp_path).pending["packages"] == OLD
 
 
-class TestDropCachedVersions:
-    @pytest.mark.asyncio
-    async def test_only_the_sdk_is_dropped(self, uv):
-        await updater.drop_cached_versions()
-        assert uv.commands == [["/usr/bin/uv", "cache", "clean", "--quiet", "claude-agent-sdk"]]
-
-    @pytest.mark.asyncio
-    async def test_trouble_is_ignored(self, uv, monkeypatch):
-        uv.fail = "clean"
-        await updater.drop_cached_versions()
-        monkeypatch.setattr(updater, "_run_cmd", AsyncMock(side_effect=asyncio.TimeoutError()))
-        await updater.drop_cached_versions()
-        monkeypatch.setattr(updater, "find_uv_binary", lambda: None)
-        await updater.drop_cached_versions()
-
-    @pytest.mark.asyncio
-    async def test_cache_is_kept_if_the_bot_runs_from_it(self, uv, tmp_path, monkeypatch):
-        (tmp_path / "cached.py").touch()
-        (tmp_path / "__init__.py").symlink_to(tmp_path / "cached.py")
-        spec = SimpleNamespace(origin=str(tmp_path / "__init__.py"))
-        monkeypatch.setattr(updater.importlib.util, "find_spec", lambda name: spec)
-        await updater.drop_cached_versions()
-        assert uv.commands == []
-
-
 def _make_bot(tmp_path, *, notify: bool = True, interval: int = 3600):
     env = {
         "TELEGRAM_BOT_TOKEN": "123:abc",
@@ -466,12 +441,10 @@ def steps(monkeypatch):
         check=AsyncMock(return_value=CHECK),
         verify=AsyncMock(return_value=VERIFIED),
         apply=AsyncMock(return_value=UpdateResult(updated=True, old_version="0.2.204", new_version="0.2.205")),
-        drop_cache=AsyncMock(),
     )
     monkeypatch.setattr("claude_tg.bot_maintenance.check_for_update", mocks.check)
     monkeypatch.setattr("claude_tg.bot_maintenance.verify_update", mocks.verify)
     monkeypatch.setattr("claude_tg.bot_maintenance.apply_update", mocks.apply)
-    monkeypatch.setattr("claude_tg.bot_maintenance.drop_cached_versions", mocks.drop_cache)
     return mocks
 
 
@@ -530,7 +503,6 @@ class TestBotUpdateCycle:
         steps.apply.side_effect = apply
         assert await bot._run_claude_update_cycle() == "updated"
         assert steps.verify.await_count == 1
-        steps.drop_cache.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_turn_that_starts_while_waiting_for_the_locks_goes_first(self, tmp_path, steps):
@@ -557,7 +529,6 @@ class TestBotUpdateCycle:
         await bot._run_claude_update_cycle()
         assert [call.args[0].latest_version for call in steps.verify.await_args_list] == ["0.2.205", "0.2.206"]
         assert steps.apply.await_args.args[0].new_version == "0.2.206"
-        assert steps.drop_cache.await_count == 2  # uv would keep every version for ever
 
     @pytest.mark.asyncio
     async def test_rejected_version_is_reported_once_and_not_tried_again(self, tmp_path, steps):
@@ -583,7 +554,6 @@ class TestBotUpdateCycle:
         assert await bot._run_claude_update_cycle() == "postponed"
         assert await bot._run_claude_update_cycle() == "postponed"
         assert steps.verify.await_count == 2
-        steps.drop_cache.assert_awaited_once()  # the next try must not download it again
         steps.apply.assert_not_awaited()
         assert _sent(bot) == []
 

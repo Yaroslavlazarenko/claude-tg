@@ -14,7 +14,6 @@ from .updater import (
     VerifiedUpdate,
     apply_update,
     check_for_update,
-    drop_cached_versions,
     remove_trial,
     verify_update,
 )
@@ -28,7 +27,6 @@ _CONFIRM_UPDATE_AFTER = 120.0
 class MaintenanceMixin:
     """Background upkeep: SDK auto-update and idle session reaping."""
 
-    _checked_version: str = ""  # the last version that was tried
     _verified_update: VerifiedUpdate | None = None  # passed its check, waits for the bot to be idle
     _sending_update_notices: bool = False
 
@@ -52,9 +50,6 @@ class MaintenanceMixin:
     async def _verify_claude_update(self, check) -> str:
         """Try the new version in a throwaway environment. Slow, but holds no locks."""
         old, new = check.current_version, check.latest_version
-        if self._checked_version != new:
-            await drop_cached_versions()
-            self._checked_version = new
         logger.info("Checking claude-agent-sdk %s before the update from %s", new, old)
         started = time.monotonic()
         try:
