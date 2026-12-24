@@ -460,3 +460,99 @@ class TestForkFromMain:
         assert options.resume is None
         assert options.fork_session is False
 
+
+class TestPrivateChatTopics:
+    @pytest.mark.asyncio
+    async def test_create_and_close_task_in_private_chat_with_topics_enabled(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="aleii_claude_tg_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=True,
+            )
+        )
+
+        created = await bot.create_task("Private task", "Check logs")
+        assert created["chat_id"] == 964804554
+        assert created["thread_id"] == 77
+        assert created["topic_link"] == "https://t.me/aleii_claude_tg_bot/77"
+        bot._app.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=964804554, name="Private task"
+        )
+        bot._app.bot.send_message.assert_awaited_once()
+        assert bot._app.bot.send_message.call_args.kwargs["chat_id"] == 964804554
+        assert bot._app.bot.send_message.call_args.kwargs["message_thread_id"] == 77
+
+        closed = await bot.close_task(77, chat_id=964804554)
+        assert closed["status"] == "closed"
+        bot._app.bot.close_forum_topic.assert_not_awaited()
+        bot._app.bot.edit_forum_topic.assert_awaited_once_with(
+            chat_id=964804554,
+            message_thread_id=77,
+            name="🗄 Private task",
+        )
+
+    @pytest.mark.asyncio
+    async def test_private_chat_topics_preferred_when_enabled_even_with_supergroup(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="-1005641124418")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="my_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=False,
+            )
+        )
+
+        created = await bot.create_task("DM topic")
+        assert created["chat_id"] == 964804554
+        assert created["topic_link"] == "https://t.me/my_bot/77"
+
+        # Explicit supergroup chat_id still targets the supergroup
+        await bot.create_task("Group topic", chat_id=-1005641124418)
+        assert bot._app.bot.create_forum_topic.call_args_list[-1].kwargs["chat_id"] == -1005641124418
+
+    @pytest.mark.asyncio
+    async def test_private_chat_falls_back_to_supergroup_when_topics_disabled(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="-1005641124418")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="my_bot",
+                has_topics_enabled=False,
+                allows_users_to_create_topics=False,
+            )
+        )
+
+        created = await bot.create_task("Fallback task", chat_id=964804554)
+        assert created["chat_id"] == -1005641124418
+        assert created["topic_link"] == "https://t.me/c/5641124418/77"
+
+    @pytest.mark.asyncio
+    async def test_private_chat_without_topics_or_supergroup_raises_helpful_error(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="my_bot",
+                has_topics_enabled=False,
+                allows_users_to_create_topics=False,
+            )
+        )
+
+        with pytest.raises(PermissionError, match="BotFather"):
+            await bot.create_task("Cannot create")
+
+    @pytest.mark.asyncio
+    async def test_private_chat_topic_message_routing_uses_is_topic_message(self, tmp_path):
+        from claude_tg.bot import _extract_thread_id
+
+        msg_topic = SimpleNamespace(chat_id=964804554, message_thread_id=42, is_topic_message=True)
+        msg_reply = SimpleNamespace(chat_id=964804554, message_thread_id=10, is_topic_message=False)
+        msg_general = SimpleNamespace(chat_id=964804554, message_thread_id=None, is_topic_message=False)
+        assert _extract_thread_id(msg_topic, 964804554) == 42
+        assert _extract_thread_id(msg_reply, 964804554) is None
+        assert _extract_thread_id(msg_general, 964804554) is None
+
+

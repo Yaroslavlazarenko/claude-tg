@@ -262,18 +262,24 @@ _RESTART_RESUME_MAX_ATTEMPTS = 2
 _RESTART_RESUME_DELAY_SECONDS = 1.5
 
 
-def _topic_link(chat_id: int, thread_id: int | None) -> str:
-    """Return a clickable t.me/c/... link for a supergroup forum topic, or empty string."""
-    if not thread_id or not str(chat_id).startswith("-100"):
+def _topic_link(chat_id: int, thread_id: int | None, bot_username: str = "") -> str:
+    """Return a clickable topic link for a supergroup or private chat topic, or empty string."""
+    if not thread_id:
         return ""
-    internal_id = str(chat_id)[4:]
-    return f"https://t.me/c/{internal_id}/{thread_id}"
+    if str(chat_id).startswith("-100"):
+        internal_id = str(chat_id)[4:]
+        return f"https://t.me/c/{internal_id}/{thread_id}"
+    if chat_id > 0 and bot_username:
+        uname = bot_username.lstrip("@").strip()
+        if uname:
+            return f"https://t.me/{uname}/{thread_id}"
+    return ""
 
 
 def _format_topic_title(status: str, title: str) -> str:
     clean = (title or "Task").strip()
     icon = _TASK_STATUS_ICONS.get(status, "")
-    prefix = f"{icon} " if icon and status in ("working", "running", "needs_input", "done") else ""
+    prefix = f"{icon} " if icon and status in ("working", "running", "needs_input", "done", "closed") else ""
     max_body = 128 - len(prefix)
     return (prefix + clean[:max_body]).strip()
 
@@ -361,7 +367,7 @@ class _ChatSession:
         clean = (detail or "").replace("\n", " ").strip()[:240]
         self.recent_events.append(f"[{ts}] {kind}: {clean}" if clean else f"[{ts}] {kind}")
 
-    def to_status_dict(self, include_events: bool = False) -> dict:
+    def to_status_dict(self, include_events: bool = False, bot_username: str = "") -> dict:
         if self.status == "needs_input":
             effective_status = "needs_input"
         elif self.runner.is_processing:
@@ -383,7 +389,7 @@ class _ChatSession:
             "last_reply": self.last_reply[:1000],
             "session_cost_usd": round(self.session_cost, 4),
         }
-        link = _topic_link(self.chat_id, self.thread_id)
+        link = _topic_link(self.chat_id, self.thread_id, bot_username=bot_username)
         if link:
             data["topic_link"] = link
         if include_events:
@@ -405,6 +411,9 @@ class ClaudeTelegramBot:
         self._claude_updater_task: asyncio.Task | None = None
         self._restart_resume_task: asyncio.Task | None = None
         self._shutting_down: bool = False
+        self._bot_username: str = ""
+        self._has_topics_enabled: bool | None = None
+        self._allows_users_to_create_topics: bool | None = None
 
         self._chats: dict[int, _ChatSession] = {}
         self._tasks: dict[tuple[int, int], _ChatSession] = {}
@@ -2231,13 +2240,46 @@ class ClaudeTelegramBot:
 
     # --- Forum Topic Tasks (Claude Duet-style) ---
 
-    def _default_tasks_chat_id(self) -> int:
-        """Prefer a configured supergroup chat (< 0) for forum topic tasks."""
+    async def _refresh_bot_topic_info(self, bot=None, *, force: bool = False) -> None:
+        """Cache bot username and private-chat topic capability flags from get_me()."""
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if not tg_bot or not hasattr(tg_bot, "get_me"):
+            return
+        if not force and self._has_topics_enabled is not None and self._bot_username:
+            return
+        try:
+            me = await tg_bot.get_me()
+        except Exception as e:
+            logger.debug("get_me failed while checking topic capabilities: %s", e)
+            return
+        if not me:
+            return
+        username = getattr(me, "username", None)
+        if isinstance(username, str):
+            self._bot_username = username.lstrip("@").strip()
+        has_topics = getattr(me, "has_topics_enabled", None)
+        if isinstance(has_topics, bool):
+            self._has_topics_enabled = has_topics
+        allows_create = getattr(me, "allows_users_to_create_topics", None)
+        if isinstance(allows_create, bool):
+            self._allows_users_to_create_topics = allows_create
+
+    def _fallback_supergroup_chat_id(self) -> int | None:
+        """Return a configured supergroup chat (< 0) if available."""
         if self.config.chat_id < 0:
             return self.config.chat_id
         for cid in sorted(self.config.allowed_chat_ids):
             if cid < 0:
                 return cid
+        return None
+
+    def _default_tasks_chat_id(self) -> int:
+        """Prefer primary private chat when topics are enabled, else a configured supergroup."""
+        if self.config.chat_id > 0 and self._has_topics_enabled is True:
+            return self.config.chat_id
+        sg = self._fallback_supergroup_chat_id()
+        if sg is not None:
+            return sg
         return self.config.chat_id
 
     async def _sync_topic_title(self, task: _ChatSession, bot=None) -> None:
@@ -2275,7 +2317,7 @@ class ClaudeTelegramBot:
         if len(snippet) > 260:
             snippet = snippet[:257] + "…"
         label = task.title or f"Task {task.thread_id}"
-        link = _topic_link(task.chat_id, task.thread_id)
+        link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
         tail = f"\n{link}" if link else ""
         if status == "needs_input":
             msg = f"⏳ [{label}] Ждёт ответа: {snippet}{tail}" if snippet else f"⏳ [{label}] Ждёт ответа{tail}"
@@ -2299,7 +2341,7 @@ class ClaudeTelegramBot:
         summary: str = "",
     ) -> str:
         label = task.title or f"Task {task.thread_id}"
-        link = _topic_link(task.chat_id, task.thread_id)
+        link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
         link_part = f" ({link})" if link else ""
         header = f'[TASK EVENT] Task #{task.thread_id} "{label}"{link_part} status={status}'
 
@@ -2429,7 +2471,7 @@ class ClaudeTelegramBot:
                 bot=bot,
                 silent=(norm == "done"),
             )
-        return task.to_status_dict(include_events=True)
+        return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
     async def update_task_status(
         self,
@@ -2458,17 +2500,35 @@ class ClaudeTelegramBot:
     ) -> dict:
         if not self._app:
             raise RuntimeError("Bot application not initialized")
-        cid = int(chat_id) if chat_id else self._default_tasks_chat_id()
-        if cid >= 0:
-            raise ValueError(
-                f"Chat {cid} is not a supergroup with Topics. Configure a supergroup chat_id (< 0)."
-            )
+        requested_cid = int(chat_id) if chat_id else 0
+        if requested_cid > 0 or (not requested_cid and self.config.chat_id > 0):
+            await self._refresh_bot_topic_info(force=(self._has_topics_enabled is not True))
+        cid = requested_cid if requested_cid else self._default_tasks_chat_id()
+        if cid > 0 and self._has_topics_enabled is not True:
+            sg = self._fallback_supergroup_chat_id()
+            if sg is not None:
+                cid = sg
+            else:
+                handle = f"@{self._bot_username}" if self._bot_username else "the bot"
+                raise PermissionError(
+                    f"Private chat topics are not enabled for {handle}. "
+                    "Enable Threaded Mode / Topics in @BotFather (Bot Settings → Threaded Mode), "
+                    "or configure a supergroup chat_id (< 0)."
+                )
         clean_title = (title or "Task").strip()[:120]
         try:
             topic = await self._app.bot.create_forum_topic(chat_id=cid, name=clean_title)
         except (Forbidden, BadRequest) as e:
             msg = str(e)
             low = msg.lower()
+            if cid > 0:
+                if any(k in low for k in ("topic", "thread", "forum", "disabled", "not allowed", "method")):
+                    handle = f"@{self._bot_username}" if self._bot_username else "the bot"
+                    raise PermissionError(
+                        f"Private chat topics are disabled or unavailable for {handle}. "
+                        "Enable Threaded Mode / Topics in @BotFather (Bot Settings → Threaded Mode)."
+                    ) from e
+                raise ValueError(f"Failed to create private chat topic: {msg}") from e
             if any(k in low for k in ("not enough rights", "manage topics", "can_manage_topics", "right", "forum", "topic")):
                 raise PermissionError(
                     "Bot lacks permission to manage forum topics (enable Topics in the supergroup and grant the bot 'can_manage_topics' admin right)."
@@ -2506,7 +2566,7 @@ class ClaudeTelegramBot:
             task.buffer.append(prompt.strip())
             await self._schedule_debounce(ctx, task)
 
-        return task.to_status_dict(include_events=True)
+        return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
     async def send_to_task(
         self,
@@ -2535,7 +2595,7 @@ class ClaudeTelegramBot:
         )
         task.buffer.append(text)
         await self._schedule_debounce(ctx, task)
-        return task.to_status_dict(include_events=True)
+        return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
     async def close_task(self, thread_id: int, *, chat_id: int | None = None) -> dict:
         task = self._find_task(thread_id, chat_id=chat_id)
@@ -2550,14 +2610,27 @@ class ClaudeTelegramBot:
         task.record_event("CLOSED", "by main chat")
         self._save_tasks_state()
         if self._app and task.thread_id:
-            try:
-                await self._app.bot.close_forum_topic(
-                    chat_id=task.chat_id,
-                    message_thread_id=task.thread_id,
-                )
-            except Exception as e:
-                logger.warning("close_forum_topic failed for %s: %s", task.thread_id, e)
-        return task.to_status_dict(include_events=True)
+            if task.chat_id < 0:
+                try:
+                    await self._app.bot.close_forum_topic(
+                        chat_id=task.chat_id,
+                        message_thread_id=task.thread_id,
+                    )
+                except Exception as e:
+                    logger.warning("close_forum_topic failed for %s: %s", task.thread_id, e)
+            elif hasattr(self._app.bot, "edit_forum_topic"):
+                # Bot API closeForumTopic is supergroup-only; mark closed in topic title for private chats.
+                desired = _format_topic_title("closed", task.title)
+                try:
+                    await self._app.bot.edit_forum_topic(
+                        chat_id=task.chat_id,
+                        message_thread_id=task.thread_id,
+                        name=desired,
+                    )
+                    task.last_topic_title = desired
+                except Exception as e:
+                    logger.debug("edit_forum_topic (closed) failed for %s: %s", task.thread_id, e)
+        return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
     def list_tasks_data(self, include_closed: bool = False) -> list[dict]:
         tasks = sorted(
@@ -2566,7 +2639,7 @@ class ClaudeTelegramBot:
             reverse=True,
         )
         return [
-            t.to_status_dict(include_events=False)
+            t.to_status_dict(include_events=False, bot_username=self._bot_username)
             for t in tasks
             if include_closed or t.status != "closed"
         ]
@@ -2700,7 +2773,11 @@ class ClaudeTelegramBot:
                             if task is None:
                                 await self._send_http_json(writer, "404 Not Found", {"error": f"Task {tid} not found"})
                                 return
-                            await self._send_http_json(writer, "200 OK", task.to_status_dict(include_events=True))
+                            await self._send_http_json(
+                                writer,
+                                "200 OK",
+                                task.to_status_dict(include_events=True, bot_username=self._bot_username),
+                            )
                             return
                         if method == "POST" and len(segs) == 3 and segs[2] == "message":
                             task = await self.send_to_task(
@@ -2797,6 +2874,7 @@ class ClaudeTelegramBot:
 
         async def _post_init(app: Application):
             self._app = app
+            await self._refresh_bot_topic_info(app.bot, force=True)
             # Register bot commands menu
             commands = [
                 ("clear", "Новая сессия"),

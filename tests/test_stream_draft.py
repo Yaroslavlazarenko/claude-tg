@@ -118,3 +118,15 @@ def test_ptb_keeps_unknown_stop_update_in_api_kwargs():
         "chat": {"id": 42, "type": "private"}, "draft_id": 123}}
     upd = Update.de_json(raw, None)
     assert upd.api_kwargs["stopped_message_generation"]["draft_id"] == 123
+
+
+def test_draft_sends_message_thread_id_for_topics():
+    async def run():
+        bot = FakeBot()
+        s = TelegramStream(bot, 42, update_interval=0, message_thread_id=77)
+        await s.start()
+        m, kw = bot.calls[0]
+        assert m == "sendRichMessageDraft"
+        assert kw["message_thread_id"] == 77
+    asyncio.run(run())
+

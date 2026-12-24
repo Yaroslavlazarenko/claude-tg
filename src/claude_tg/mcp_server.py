@@ -417,7 +417,7 @@ async def create_task(
     if fork_from_main:
         payload["fork_from_main"] = True
     cid = _env_chat_id()
-    if cid and cid < 0:
+    if cid:
         payload["chat_id"] = cid
     return await asyncio.to_thread(_task_api_request_sync, "POST", "/tasks", payload)
 

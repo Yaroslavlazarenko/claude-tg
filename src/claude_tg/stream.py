@@ -255,6 +255,7 @@ class TelegramStream:
             await self.bot.do_api_request("sendRichMessageDraft", api_kwargs={
                 "chat_id": self.chat_id, "draft_id": self.draft_id,
                 "rich_message": {"markdown": markdown}, "can_stop": True,
+                **self._thread_kwargs(),
             })
         except Exception as e:
             logger.warning(f"Draft send failed: {e} (text length: {len(markdown)})")
