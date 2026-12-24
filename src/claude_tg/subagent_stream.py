@@ -245,6 +245,7 @@ class SubagentStreamer:
                     await asyncio.sleep(_POLL)
                 else:
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(done.wait(), _POLL)
+                        async with asyncio.timeout(_POLL):
+                            await done.wait()
         except Exception:
             logger.exception("Subagent progress stopped (tool_use_id=%s)", tool_use_id)

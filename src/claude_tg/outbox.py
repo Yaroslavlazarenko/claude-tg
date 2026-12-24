@@ -111,8 +111,10 @@ class Outbox:
                     pause = await self._send_due(bot)
             except Exception:
                 logger.exception("Outbox error")
+            # Not wait_for(): before Python 3.12 it can swallow a cancellation
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), pause)
+                async with asyncio.timeout(pause):
+                    await self._wake.wait()
 
     async def _send_due(self, bot) -> float | None:
         """Send what may go now. Returns the time until the next attempt, None if nothing is waiting."""

@@ -654,7 +654,8 @@ class BgStatusIndicator:
                 if bot is not None:
                     await self.tick(bot)
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=self.poll_interval)
+                    async with asyncio.timeout(self.poll_interval):
+                        await self._wake.wait()
                 except asyncio.TimeoutError:
                     pass
             except asyncio.CancelledError:

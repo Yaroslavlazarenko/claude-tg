@@ -227,7 +227,8 @@ class TelegramStream:
             self._last_update = float("-inf")
         if self._wake_worker():
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._idle.wait(), _PUSH_WAIT)
+                async with asyncio.timeout(_PUSH_WAIT):
+                    await self._idle.wait()
 
     # --- Telegram ---------------------------------------------------------
 
@@ -265,7 +266,8 @@ class TelegramStream:
                     pause = 1.0  # it did not work, and update_interval is 0
                 self._idle.set()
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), pause)
+                    async with asyncio.timeout(pause):
+                        await self._wake.wait()
                 self._idle.clear()
         finally:
             self._idle.set()

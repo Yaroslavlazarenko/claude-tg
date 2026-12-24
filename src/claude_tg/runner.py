@@ -1114,7 +1114,8 @@ class ClaudeRunner:
             queue = self._event_queue
         while True:
             try:
-                item = await asyncio.wait_for(queue.get(), timeout=30)
+                async with asyncio.timeout(30):
+                    item = await queue.get()
             except asyncio.TimeoutError:
                 reader_alive = self._reader_task is not None and not self._reader_task.done()
                 if self.process_alive and reader_alive:

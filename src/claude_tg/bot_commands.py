@@ -184,7 +184,7 @@ class CommandsMixin:
             os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = str(chat.thread_id)
         else:
             os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
 
     # --- Custom commands (from {work_dir}/commands/ directory) ---
 
