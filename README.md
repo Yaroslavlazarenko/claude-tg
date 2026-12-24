@@ -71,12 +71,12 @@ A background reader puts every SDK event into a queue, so output is never lost b
 - A new session starts after 24 hours without messages (`CLAUDE_TG_SESSION_TIMEOUT`), and the bot says so
 
 ### Delivery
-Telegram limits and network failures do not lose answers. The bot waits out rate limits, retries, and falls back from rich text to HTML to plain text only when Telegram rejects the formatting. If Telegram stays unreachable, the finished answer is kept in `data/outbox.json` and sent later, also after a restart. A turn never stops because Telegram is down.
+Telegram limits and network failures do not lose answers. A finished answer is saved in `data/outbox.json` first and removed once Telegram has it. The bot waits out rate limits and keeps trying for up to 48 hours, also after a restart and in the right order. In rare cases a message can arrive twice. Answers for a deleted topic go to the main chat with a note. A turn never stops because Telegram is down.
 
 ### Mid-turn interaction
 - Send messages while Claude is working — they're injected via stdin into the running conversation
 - Messages are debounced (0.5s) so rapid typing merges into one
-- Edit a message you already sent, and Claude gets the corrected text
+- Edit a message you already sent (one of the last 50), and Claude gets the corrected text
 - Cancel button on every response
 
 ### Media
@@ -202,10 +202,16 @@ systemctl enable --now claude-tg
 Claude runs without permission prompts (`bypassPermissions`) as the user that runs the bot. Whoever can write to the bot can do everything that user can.
 - Only the chats in `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_CHAT_IDS` are served. In a group, that means **every member**: allow only groups where you trust everyone.
 - The local API needs its token (see above).
-- Chat logs and uploads are stored unencrypted in the work dir.
+- Chat logs, uploads and answers waiting for delivery are stored unencrypted in the work dir. Uploads are deleted with their session (`/clear` or the inactivity limit).
 
 ### SDK updates
-Every hour the bot looks for a new `claude-agent-sdk`, which includes the Claude Code CLI. A new version is first tested in a separate environment: imports, the CLI, and one real turn with your model. Only then is it installed, once the bot is idle. If the bot does not start with it, the previous versions are restored automatically. The bot tells you about updates, skipped versions and rollbacks (`CLAUDE_TG_CLAUDE_UPDATE_NOTIFY=0` keeps it quiet, `CLAUDE_TG_CLAUDE_UPDATE_INTERVAL=0` turns updates off).
+Every hour the bot looks for a new `claude-agent-sdk`, which includes the Claude Code CLI.
+
+1. The new version is tried in a separate environment: imports, the CLI, and one short turn with your model. If the turn fails with the current version too, the check is repeated later. If only the new version fails, it is skipped.
+2. Exactly the tested packages are installed, once the bot is idle.
+3. After two minutes of normal running the update is confirmed. If the bot cannot start before that, the previous packages are restored automatically.
+
+The bot tells you about updates, skipped versions and rollbacks. The state is in `data/sdk_update.json`. This needs `uv` and an API key or token in the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`).
 
 ## Configuration
 
