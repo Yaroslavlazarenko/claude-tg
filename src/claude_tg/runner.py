@@ -39,6 +39,8 @@ class EventType(Enum):
     TOOL_START = auto()
     TOOL_USE = auto()
     TOOL_RESULT = auto()
+    TEXT_BLOCK = auto()  # a new text block starts: separate it from earlier text
+    NOTICE = auto()  # service line for the chat, not part of the answer
     RESULT = auto()
 
 
@@ -57,6 +59,20 @@ class RunnerEvent:
     context_pct: float | None = None
     model: str = ""
     active_bg_tasks: int = 0
+
+
+@dataclass
+class BackgroundTask:
+    """Work the CLI runs outside the model: a shell command or a subagent."""
+    task_id: str
+    kind: str = "other"  # "shell" | "agent" | "other"
+    description: str = ""
+    tool_use_id: str = ""
+    foreground: bool = False  # the tool call has not returned: it is the current activity
+    started_at: float = field(default_factory=time.monotonic)
+
+
+_TASK_KINDS = {"local_bash": "shell", "local_agent": "agent", "local_workflow": "agent"}
 
 
 # Queue sentinel types — signal EOF or errors from the background reader.
@@ -484,6 +500,7 @@ class ClaudeRunner:
         self._mcp_fingerprint: str = ""
         # Active background tasks/subagents (task_id -> tool_use_id)
         self._active_bg_tasks: dict[str, str] = {}
+        self._bg_task_info: dict[str, BackgroundTask] = {}
         self._ended_bg_tasks: deque[str] = deque(maxlen=_MAX_ENDED_BG_TASKS)
         self._recent_tool_names: dict[str, str] = {}
         self._bg_tasks_last_cleared_at: float = 0.0
@@ -496,6 +513,16 @@ class ClaudeRunner:
         """Snapshot of currently active background task IDs."""
         return frozenset(self._active_bg_tasks)
 
+    def background_tasks(self) -> list[BackgroundTask]:
+        """Active commands and subagents, oldest first."""
+        result = []
+        for task_id, tool_use_id in self._active_bg_tasks.items():
+            info = self._bg_task_info.get(task_id) or BackgroundTask(task_id, kind="agent")
+            info.tool_use_id = tool_use_id or info.tool_use_id
+            info.foreground = bool(info.tool_use_id) and info.tool_use_id in self._recent_tool_names
+            result.append(info)
+        return result
+
     @property
     def bg_tasks_last_cleared_at(self) -> float:
         """Monotonic timestamp when the last active background task finished."""
@@ -504,6 +531,7 @@ class ClaudeRunner:
     def clear_background_tasks(self) -> None:
         """Reset all tracked background task state (on cancel/stop/EOF/respawn)."""
         self._active_bg_tasks.clear()
+        self._bg_task_info.clear()
         self._ended_bg_tasks.clear()
         self._recent_tool_names.clear()
         self._bg_tasks_last_cleared_at = 0.0
@@ -518,7 +546,9 @@ class ClaudeRunner:
                 pass
         self._ended_bg_tasks.append(task_id)
 
-    def _mark_bg_task_started(self, task_id: str, tool_use_id: str = "") -> None:
+    def _mark_bg_task_started(
+        self, task_id: str, tool_use_id: str = "", kind: str = "agent", description: str = ""
+    ) -> None:
         key = (task_id or tool_use_id).strip()
         tid = (tool_use_id or "").strip()
         if not key:
@@ -531,12 +561,16 @@ class ClaudeRunner:
         # Upgrade a temporary tool_use_id entry once the canonical task_id arrives.
         if task_id and tid and tid != key and tid in self._active_bg_tasks:
             self._active_bg_tasks.pop(tid, None)
+            self._bg_task_info.pop(tid, None)
         existing = self._active_bg_tasks.get(key)
+        if description or key not in self._bg_task_info:
+            self._bg_task_info[key] = BackgroundTask(key, kind=kind, description=description, tool_use_id=tid)
         if existing is None:
             self._active_bg_tasks[key] = tid
             logger.info(
-                "Background task started: %s (tool_id=%s, active=%d)",
+                "Background task started: %s (kind=%s, tool_id=%s, active=%d)",
                 key,
+                kind,
                 tid or "-",
                 len(self._active_bg_tasks),
             )
@@ -557,6 +591,7 @@ class ClaudeRunner:
                     to_remove.append(active_key)
         for rem in to_remove:
             self._active_bg_tasks.pop(rem, None)
+            self._bg_task_info.pop(rem, None)
             self._remember_ended_bg_task(rem)
         if key and key not in to_remove:
             self._remember_ended_bg_task(key)
@@ -583,7 +618,11 @@ class ClaudeRunner:
         tool_use_id = str(getattr(msg, "tool_use_id", None) or data.get("tool_use_id") or "").strip()
 
         if subtype == "task_started":
-            self._mark_bg_task_started(task_id, tool_use_id)
+            task_type = str(getattr(msg, "task_type", None) or data.get("task_type") or "")
+            description = str(getattr(msg, "description", None) or data.get("description") or "").strip()
+            # Older CLIs send no task_type: those only reported subagents here
+            kind = _TASK_KINDS.get(task_type, "other") if task_type else "agent"
+            self._mark_bg_task_started(task_id, tool_use_id, kind, description)
         elif subtype == "task_notification":
             status = str(getattr(msg, "status", None) or data.get("status") or "").strip().lower()
             if status in TERMINAL_TASK_STATUSES:

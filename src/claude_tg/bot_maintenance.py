@@ -84,6 +84,9 @@ class MaintenanceMixin:
 
         return "up_to_date"
 
+    async def _confirm_update_when_healthy(self):
+        """Mark a freshly installed SDK version as good once the bot has run on it for a while."""
+
     async def _watch_claude_updates(self):
         """Periodically check for and install claude-agent-sdk updates."""
         interval = self.config.claude_update_interval

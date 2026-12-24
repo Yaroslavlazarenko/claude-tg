@@ -20,6 +20,7 @@ class _LazyStream:
         self._real: TelegramStream | None = None
         self._tool_lines: list[str] = []
         self._tool_mode_override: tuple[str, object] | None = None
+        self._model: str = ""
         # SubagentStreamer and the silence watchdog in _stream_turn use stream.bot
         # and stream.chat_id directly, so they need no placeholder message.
         self.bot = bot
@@ -39,6 +40,8 @@ class _LazyStream:
                 if markup is not None:
                     self._real.reply_markup = markup
             await self._real.start()
+            if self._model:
+                await self._real.set_model(self._model)
             for line in self._tool_lines[-self._TOOL_REPLAY_LIMIT:]:
                 await self._real.push_tool_call(line)
             self._tool_lines.clear()
@@ -64,6 +67,23 @@ class _LazyStream:
     async def push_tool_result(self, html: str):
         if self._real is not None:
             await self._real.push_tool_result(html)
+
+    async def push_notice(self, text: str):
+        if self._real is not None:
+            await self._real.push_notice(text)
+
+    async def new_text_block(self):
+        if self._real is not None:
+            await self._real.new_text_block()
+
+    async def tool_done(self):
+        if self._real is not None:
+            await self._real.tool_done()
+
+    async def set_model(self, model: str):
+        self._model = model
+        if self._real is not None:
+            await self._real.set_model(model)
 
     async def start_new_message(self):
         if self._real is not None:
@@ -109,6 +129,18 @@ class _HeadlessStream:
         return None
 
     async def push_tool_result(self, html: str):
+        return None
+
+    async def push_notice(self, text: str):
+        return None
+
+    async def new_text_block(self):
+        return None
+
+    async def tool_done(self):
+        return None
+
+    async def set_model(self, model: str):
         return None
 
     async def start_new_message(self):

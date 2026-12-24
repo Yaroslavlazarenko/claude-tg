@@ -30,6 +30,7 @@ from .config import Config
 from .conversation_log import ConversationLog
 from .media import MediaHandler
 from .message_context import _extract_thread_id, _RichMessageFilter, normalize_thread_id
+from .outbox import Outbox
 from .review import ReviewHandler
 from .runner import ClaudeRunner
 from .session import _HEADLESS_TASK_ID_BASE, _ChatSession
@@ -71,7 +72,9 @@ class ClaudeTelegramBot(
             upload_dir=os.path.join(config.work_dir, "claude-tg-uploads")
         )
         self.conversation_log = ConversationLog(config.work_dir)
+        self.outbox = Outbox(Path(config.work_dir) / "data" / "outbox.json")
         self._app: Application | None = None
+        self._background: list[asyncio.Task] = []
         self._orphan_watcher: asyncio.Task | None = None
         self._claude_updater_task: asyncio.Task | None = None
         self._stale_session_watcher: asyncio.Task | None = None
@@ -117,6 +120,19 @@ class ClaudeTelegramBot(
             is_main_busy=self._main_chat_is_processing,
             state_path=Path(config.work_dir) / "data" / "bg_status.json",
         )
+
+    def _start_background(self, coro, name: str) -> asyncio.Task:
+        """Start a background loop that is cancelled on shutdown."""
+        task = asyncio.create_task(coro, name=name)
+        self._background.append(task)
+        return task
+
+    async def _stop_background(self) -> None:
+        tasks = [t for t in self._background if not t.done() and t is not asyncio.current_task()]
+        self._background.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _main_chat_is_processing(self) -> bool:
         main = self._chats.get(self.config.chat_id)
@@ -381,14 +397,16 @@ class ClaudeTelegramBot(
                     await app.bot.send_message(restart_cid, "✅ Restart complete.", **kwargs)
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
-            self._orphan_watcher = asyncio.create_task(self._watch_orphan_turns())
-            self._stale_session_watcher = asyncio.create_task(self._watch_stale_sessions())
+            self._orphan_watcher = self._start_background(self._watch_orphan_turns(), "orphan-turns")
+            self._stale_session_watcher = self._start_background(self._watch_stale_sessions(), "stale-sessions")
+            self._start_background(self.outbox.run(lambda: self._app.bot if self._app else None), "outbox")
+            self._start_background(self._confirm_update_when_healthy(), "update-check")
             await self._bg_status.cleanup_stale(app.bot)
-            self._bg_status_watcher = asyncio.create_task(
-                self._bg_status.run(lambda: self._app.bot if self._app else None)
+            self._bg_status_watcher = self._start_background(
+                self._bg_status.run(lambda: self._app.bot if self._app else None), "bg-status"
             )
             if self.config.claude_update_interval > 0:
-                self._claude_updater_task = asyncio.create_task(self._watch_claude_updates())
+                self._claude_updater_task = self._start_background(self._watch_claude_updates(), "sdk-updates")
 
         async def _cancel_bg_status_watcher():
             if self._bg_status_watcher and not self._bg_status_watcher.done():
@@ -405,13 +423,7 @@ class ClaudeTelegramBot(
 
         async def _post_shutdown(app: Application):
             await self._save_and_mark_restarting_sessions(bot=app.bot, edit_messages=False)
-            await _cancel_bg_status_watcher()
-            if self._stale_session_watcher and not self._stale_session_watcher.done():
-                self._stale_session_watcher.cancel()
-                try:
-                    await self._stale_session_watcher
-                except asyncio.CancelledError:
-                    pass
+            await self._stop_background()
 
         app = (
             Application.builder()

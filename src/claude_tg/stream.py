@@ -9,7 +9,8 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 
 from .formatter import md_to_html
-from .message_chain import MessageChain, normalize_tool_mode
+from .message_chain import THINKING_TAG, MessageChain, normalize_tool_mode
+from .outbox import Outbox
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,6 @@ RICH_ENABLED = os.environ.get("CLAUDE_TG_RICH", "1") != "0"
 # CLAUDE_TG_DRAFT=0 turns it off.
 DRAFT_ENABLED = RICH_ENABLED and os.environ.get("CLAUDE_TG_DRAFT", "1") != "0"
 DRAFT_KEEPALIVE = 20.0
-THINKING_TAG = "<tg-thinking>Thinking...</tg-thinking>"
 
 
 class TelegramStream:
@@ -47,8 +47,10 @@ class TelegramStream:
         reply_markup: InlineKeyboardMarkup | None = None,
         message_thread_id: int | None = None,
         tool_mode: str = "compact",
+        outbox: Outbox | None = None,
     ):
         self.bot = bot
+        self.outbox = outbox
         self.chat_id = chat_id
         self.message_thread_id = (
             int(message_thread_id)
@@ -118,8 +120,7 @@ class TelegramStream:
         return True
 
     def _draft_view(self) -> str:
-        display = self.chain.render().rstrip()
-        return f"{display}\n\n{THINKING_TAG}" if display else THINKING_TAG
+        return self.chain.render_live(draft=True)
 
     async def _push_draft(self):
         """Show the current buffer as a draft; on failure switch to the edit path."""
@@ -135,7 +136,7 @@ class TelegramStream:
             **self._thread_kwargs(),
         )
         self._first_msg = self._current_msg
-        display = self.chain.render()
+        display = self.chain.render_live(draft=False)
         if display.strip():
             await self._edit_message(self._current_msg, display, reply_markup=self.reply_markup)
 
@@ -205,7 +206,7 @@ class TelegramStream:
             if has_before:
                 await self.start_new_message()  # finalize `before`, open fresh placeholder
             else:
-                self.chain = MessageChain(tool_mode=self.tool_mode)
+                self.chain = self.chain.successor()
             if after:
                 self.chain.append_text(after)
             self._dirty = True
@@ -227,7 +228,7 @@ class TelegramStream:
                 return
             if not self._current_msg:
                 return
-            display = self.chain.render()
+            display = self.chain.render_live(draft=False)
             target_text = display if display.strip() else "⏳ Thinking..."
             await self._edit_message(self._current_msg, target_text, reply_markup=self.reply_markup)
             self._last_update = time.time()
@@ -235,6 +236,30 @@ class TelegramStream:
 
     async def push_tool_call(self, line: str):
         self.chain.append_tool_call(line)
+        self._dirty = True
+        await self._maybe_update()
+
+    async def push_notice(self, text: str):
+        """Show a service line (e.g. context compaction) that is not part of the answer."""
+        self.chain.append_notice(text)
+        self._dirty = True
+        await self._maybe_update()
+
+    async def new_text_block(self):
+        """The model starts a separate text block: keep it apart from the previous one."""
+        self.chain.begin_text_block()
+
+    async def tool_done(self):
+        """The running tool returned; the model is working again."""
+        self.chain.tool_done()
+        self._dirty = True
+        await self._maybe_update()
+
+    async def set_model(self, model: str):
+        """Show which model is answering right now."""
+        if model == self.chain.model:
+            return
+        self.chain.model = model
         self._dirty = True
         await self._maybe_update()
 
@@ -271,7 +296,7 @@ class TelegramStream:
                     reply_to_message_id=self._first_msg.message_id,
                     **self._thread_kwargs(),
                 )
-            display = self.chain.render()
+            display = self.chain.render_live(draft=False)
             if display.strip():
                 await self._edit_message(self._current_msg, display, reply_markup=self.reply_markup)
             self._last_update = time.time()
@@ -286,7 +311,7 @@ class TelegramStream:
                 display = self.chain.render()
                 if display.strip():
                     await self._send_final(display)
-                self.chain = MessageChain(tool_mode=self.tool_mode)
+                self.chain = self.chain.successor()
                 self._dirty = False
                 self._last_update = 0.0
                 self._new_draft()
@@ -302,7 +327,7 @@ class TelegramStream:
                     pass
 
             # Reset for new content
-            self.chain = MessageChain(tool_mode=self.tool_mode)
+            self.chain = self.chain.successor()
             self._dirty = False
             self._last_update = 0.0
 

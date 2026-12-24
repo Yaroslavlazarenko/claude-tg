@@ -189,6 +189,7 @@ class TurnsMixin:
             reply_markup=self._stream_keyboard(cid),
             message_thread_id=tid,
             tool_mode=mode,
+            outbox=self.outbox,
         )
 
     async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):

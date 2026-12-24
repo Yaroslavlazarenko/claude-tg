@@ -39,7 +39,7 @@ class Config:
             float(v) if (v := os.environ.get("CLAUDE_TG_MAX_BUDGET")) else None
         )
         self.session_timeout: int = int(
-            os.environ.get("CLAUDE_TG_SESSION_TIMEOUT", "3600")
+            os.environ.get("CLAUDE_TG_SESSION_TIMEOUT", "86400")
         )
         self.update_interval: float = float(
             os.environ.get("CLAUDE_TG_UPDATE_INTERVAL", "2.0")

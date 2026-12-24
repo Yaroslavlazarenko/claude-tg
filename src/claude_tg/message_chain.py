@@ -1,4 +1,7 @@
 """Lay out streamed text and tool calls as one Telegram message."""
+import time
+
+THINKING_TAG = "<tg-thinking>Thinking...</tg-thinking>"
 
 TOOL_MODES = ("compact", "full", "off")
 _TOOL_MODE_LABELS = {
@@ -47,6 +50,20 @@ class MessageChain:
         self._chunks: list[str] = []
         self._segments: list[tuple[str, str]] = []
         self._footer: str = ""
+        # Live state of the turn, shown while it runs and carried over by successor()
+        self.model: str = ""  # model answering right now
+        self.tool_count: int = 0
+        self.activity: str = ""  # tool running right now, "" while the model thinks
+        self.activity_since: float = time.monotonic()
+
+    def successor(self) -> "MessageChain":
+        """Return an empty chain for the next message of the same turn."""
+        nxt = MessageChain(self.max_length, self.tool_mode)
+        nxt.model = self.model
+        nxt.tool_count = self.tool_count
+        nxt.activity = self.activity
+        nxt.activity_since = self.activity_since
+        return nxt
 
     def _render_segments(self, tool_mode: str | None = None) -> str:
         mode = normalize_tool_mode(tool_mode if tool_mode is not None else self.tool_mode)
@@ -96,6 +113,21 @@ class MessageChain:
 
     def append_tool_call(self, line: str):
         self._segments.append(("tool", line))
+        self.tool_count += 1
+        self.activity = line
+        self.activity_since = time.monotonic()
+
+    def tool_done(self):
+        """The running tool returned; the model is thinking again."""
+        self.activity = ""
+        self.activity_since = time.monotonic()
+
+    def begin_text_block(self):
+        """The next text is a separate thought: start it as a new paragraph."""
+
+    def append_notice(self, text: str):
+        """Add a service line (e.g. context compaction) that is not part of the answer."""
+        self.append_text(text)
 
     def prepend_text(self, prefix: str):
         if not prefix:
@@ -147,3 +179,13 @@ class MessageChain:
         if self._footer:
             text = text.rstrip() + "\n\n" + self._footer
         return text
+
+    def render_live(self, *, draft: bool) -> str:
+        """Render the message while the turn is still running.
+
+        draft=True is a native Telegram draft, where <tg-thinking> is allowed.
+        """
+        if not draft:
+            return self.render()
+        display = self.render().rstrip()
+        return f"{display}\n\n{THINKING_TAG}" if display else THINKING_TAG
