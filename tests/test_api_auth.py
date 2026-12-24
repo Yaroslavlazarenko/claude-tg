@@ -19,6 +19,7 @@ from telegram.error import NetworkError
 from claude_tg import bot_api, mcp_server
 from claude_tg.bot import ClaudeTelegramBot
 from claude_tg.config import Config
+from claude_tg.outbox import Outbox
 
 CHAT_ID = 964804554
 
@@ -517,36 +518,36 @@ class TestBadClients:
 
 
 class TestDirectMessages:
-    async def test_parts_are_sent_with_retries(self, api, monkeypatch):
-        async def with_retry(call, *, what=""):
-            assert what
-            try:
-                return await call()
-            except NetworkError:
-                return await call()
-
-        monkeypatch.setattr(bot_api, "with_retry", with_retry, raising=False)
-        api.send_message.side_effect = [NetworkError("down"), None, None, NetworkError("down"), NetworkError("down"), None]
-        status, headers, answer = await api.call("POST", "/", "DIRECT: one ===MSG=== two\n===MSG=== ===MSG===three===MSG===four")
+    async def test_parts_go_through_the_outbox(self, api):
+        """In order, long ones split, and kept while Telegram is away."""
+        api.bot.outbox = Outbox(api.bot.outbox.path)
+        long = "word " * 1500
+        api.send_message.side_effect = [NetworkError("down"), None, None, None, None]
+        status, headers, answer = await api.call("POST", "/", f"DIRECT: one ===MSG=== {long}\n===MSG=== ===MSG===*three*")
         assert (status, answer) == (200, "ok") and headers["X-Trigger-Id"]
         assert await api.prompts() == []
-        assert [c.kwargs["text"] for c in api.send_message.await_args_list] == ["one", "one", "two", "three", "three", "four"]
+        assert api.bot.outbox.pending(CHAT_ID)
+        assert "word" in api.bot.outbox.path.read_text()  # a restart would not lose it
+
+        sender = asyncio.create_task(api.bot.outbox.run(lambda: api.bot._app.bot))
+        try:
+            async with asyncio.timeout(5):
+                while not api.send_message.await_count:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                api.bot.outbox._messages[0].next_try = 0.0  # do not wait for the pause after a failure
+                api.bot.outbox._wake.set()
+                while api.bot.outbox.pending(CHAT_ID):
+                    await asyncio.sleep(0.01)
+        finally:
+            sender.cancel()
+        texts = [c.kwargs["text"] for c in api.send_message.await_args_list]
+        assert texts[:2] == ["one", "one"] and texts[-1] == "*three*"  # plain text, not markdown
+        assert len(texts) == 5 and all(len(text) <= 4096 for text in texts)
+        assert "".join(texts[2:4]).split() == long.split()
         assert all(c.kwargs["chat_id"] == CHAT_ID for c in api.send_message.await_args_list)
         logged = [json.loads(line)["text"] for line in api.bot.conversation_log.path.read_text().splitlines()]
-        assert logged == ["one", "two", "four"]  # "three" was not delivered
-
-    async def test_caller_does_not_wait_for_telegram(self, api):
-        telegram_answers = asyncio.Event()
-
-        async def send_message(**kwargs):
-            await telegram_answers.wait()
-
-        api.send_message.side_effect = send_message
-        assert (await api.call("POST", "/", "DIRECT:Deploy complete"))[0] == 200
-        assert not api.bot.conversation_log.path.exists()
-        telegram_answers.set()
-        await api.prompts()
-        assert "Deploy complete" in api.bot.conversation_log.path.read_text()
+        assert logged == ["one", long.strip(), "*three*"]
 
 
 class TestCallers:

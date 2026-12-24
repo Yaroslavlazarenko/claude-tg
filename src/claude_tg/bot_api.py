@@ -9,7 +9,6 @@ import uuid
 from urllib.parse import parse_qs
 
 from .api_token import token_source
-from .tg_send import with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -277,19 +276,10 @@ class LocalApiMixin:
             text = prompt[7:].strip()
             parts = [p.strip() for p in text.split("===MSG===") if p.strip()]
             for part in parts:
-                try:
-                    await with_retry(
-                        lambda: self._app.bot.send_message(
-                            chat_id=self.config.chat_id,
-                            text=part,
-                            disable_web_page_preview=True,
-                        ),
-                        what="DIRECT message",
-                    )
-                    self.conversation_log.log_direct(part)
-                    logger.info("Direct message sent: %d chars", len(part))
-                except Exception as e:
-                    logger.error("Direct send failed: %s", e)
+                # The outbox splits, retries and keeps what Telegram does not take now
+                self.outbox.put(chat_id=self.config.chat_id, text=part, plain=True)
+                self.conversation_log.log_direct(part)
+                logger.info("Direct message queued: %d chars", len(part))
         else:
             # Log trigger prompt
             self.conversation_log.log_trigger(prompt, trigger_id=trigger_id)
