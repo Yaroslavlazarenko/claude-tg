@@ -2597,7 +2597,13 @@ class ClaudeTelegramBot:
         await self._schedule_debounce(ctx, task)
         return task.to_status_dict(include_events=True, bot_username=self._bot_username)
 
-    async def close_task(self, thread_id: int, *, chat_id: int | None = None) -> dict:
+    async def close_task(
+        self,
+        thread_id: int,
+        *,
+        chat_id: int | None = None,
+        delete: bool | None = None,
+    ) -> dict:
         task = self._find_task(thread_id, chat_id=chat_id)
         if task is None:
             raise KeyError(f"Task {thread_id} not found")
@@ -2607,30 +2613,44 @@ class ClaudeTelegramBot:
             await task.runner.stop()
         task.status = "closed"
         task.current_activity = ""
-        task.record_event("CLOSED", "by main chat")
-        self._save_tasks_state()
+        should_delete = (task.chat_id > 0) if delete is None else bool(delete)
+        deleted = False
         if self._app and task.thread_id:
-            if task.chat_id < 0:
+            if should_delete and hasattr(self._app.bot, "delete_forum_topic"):
                 try:
-                    await self._app.bot.close_forum_topic(
+                    await self._app.bot.delete_forum_topic(
                         chat_id=task.chat_id,
                         message_thread_id=task.thread_id,
                     )
+                    deleted = True
                 except Exception as e:
-                    logger.warning("close_forum_topic failed for %s: %s", task.thread_id, e)
-            elif hasattr(self._app.bot, "edit_forum_topic"):
-                # Bot API closeForumTopic is supergroup-only; mark closed in topic title for private chats.
-                desired = _format_topic_title("closed", task.title)
-                try:
-                    await self._app.bot.edit_forum_topic(
-                        chat_id=task.chat_id,
-                        message_thread_id=task.thread_id,
-                        name=desired,
-                    )
-                    task.last_topic_title = desired
-                except Exception as e:
-                    logger.debug("edit_forum_topic (closed) failed for %s: %s", task.thread_id, e)
-        return task.to_status_dict(include_events=True, bot_username=self._bot_username)
+                    logger.warning("delete_forum_topic failed for %s: %s", task.thread_id, e)
+            if not deleted:
+                if task.chat_id < 0:
+                    try:
+                        await self._app.bot.close_forum_topic(
+                            chat_id=task.chat_id,
+                            message_thread_id=task.thread_id,
+                        )
+                    except Exception as e:
+                        logger.warning("close_forum_topic failed for %s: %s", task.thread_id, e)
+                elif hasattr(self._app.bot, "edit_forum_topic"):
+                    # Bot API closeForumTopic is supergroup-only; mark closed in topic title as fallback.
+                    desired = _format_topic_title("closed", task.title)
+                    try:
+                        await self._app.bot.edit_forum_topic(
+                            chat_id=task.chat_id,
+                            message_thread_id=task.thread_id,
+                            name=desired,
+                        )
+                        task.last_topic_title = desired
+                    except Exception as e:
+                        logger.debug("edit_forum_topic (closed) failed for %s: %s", task.thread_id, e)
+        task.record_event("CLOSED", "by main chat (deleted)" if deleted else "by main chat")
+        self._save_tasks_state()
+        result = task.to_status_dict(include_events=True, bot_username=self._bot_username)
+        result["topic_deleted"] = deleted
+        return result
 
     def list_tasks_data(self, include_closed: bool = False) -> list[dict]:
         tasks = sorted(
@@ -2798,7 +2818,13 @@ class ClaudeTelegramBot:
                             await self._send_http_json(writer, "200 OK", task)
                             return
                         if method == "POST" and len(segs) == 3 and segs[2] == "close":
-                            task = await self.close_task(tid, chat_id=payload.get("chat_id"))
+                            raw_del = payload.get("delete")
+                            delete_opt = None if raw_del is None else bool(raw_del)
+                            task = await self.close_task(
+                                tid,
+                                chat_id=payload.get("chat_id"),
+                                delete=delete_opt,
+                            )
                             await self._send_http_json(writer, "200 OK", task)
                             return
                     await self._send_http_json(writer, "404 Not Found", {"error": f"Unknown endpoint {method} {path}"})

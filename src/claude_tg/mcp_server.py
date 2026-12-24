@@ -473,12 +473,18 @@ async def set_task_status(status: str, summary: str = "", thread_id: int = 0) ->
 
 
 @mcp.tool()
-async def close_task(thread_id: int) -> str:
-    """Stop a Task's Claude Code session and close/archive its Telegram forum topic."""
+async def close_task(thread_id: int, delete: bool | None = None) -> str:
+    """Stop a Task's Claude Code session and close or delete its Telegram topic.
+
+    By default, private-chat (DM) topics are deleted and supergroup forum topics are closed.
+    Pass delete=True to force deletion or delete=False to keep the topic (renamed with 🗄 in DMs).
+    """
     payload: dict = {}
     cid = _env_chat_id()
     if cid:
         payload["chat_id"] = cid
+    if delete is not None:
+        payload["delete"] = bool(delete)
     return await asyncio.to_thread(_task_api_request_sync, "POST", f"/tasks/{int(thread_id)}/close", payload)
 
 

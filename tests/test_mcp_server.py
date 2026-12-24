@@ -213,6 +213,9 @@ class TestThreadIdAndChatIdPropagation:
             asyncio.run(close_task(12))
             assert req.call_args.args == ("POST", "/tasks/12/close", {"chat_id": -100999})
 
+            asyncio.run(close_task(12, delete=False))
+            assert req.call_args.args == ("POST", "/tasks/12/close", {"chat_id": -100999, "delete": False})
+
     def test_create_task_forwards_private_chat_id(self):
         from claude_tg.mcp_server import create_task
 

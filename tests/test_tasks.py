@@ -25,6 +25,7 @@ def _make_bot(tmp_path, *, chat_id: int = 964804554, allowed: str = "-1005641124
             create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=77)),
             edit_forum_topic=AsyncMock(),
             close_forum_topic=AsyncMock(),
+            delete_forum_topic=AsyncMock(return_value=True),
             send_message=AsyncMock(),
         )
     )
@@ -487,12 +488,63 @@ class TestPrivateChatTopics:
 
         closed = await bot.close_task(77, chat_id=964804554)
         assert closed["status"] == "closed"
+        assert closed["topic_deleted"] is True
+        bot._app.bot.delete_forum_topic.assert_awaited_once_with(
+            chat_id=964804554,
+            message_thread_id=77,
+        )
         bot._app.bot.close_forum_topic.assert_not_awaited()
+        bot._app.bot.edit_forum_topic.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_close_task_private_chat_keep_or_fallback_on_delete_error(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                username="aleii_claude_tg_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=False,
+            )
+        )
+
+        # delete=False keeps the topic and adds closed prefix
+        await bot.create_task("Keep me")
+        closed_keep = await bot.close_task(77, chat_id=964804554, delete=False)
+        assert closed_keep["topic_deleted"] is False
+        bot._app.bot.delete_forum_topic.assert_not_awaited()
         bot._app.bot.edit_forum_topic.assert_awaited_once_with(
             chat_id=964804554,
             message_thread_id=77,
-            name="🗄 Private task",
+            name="🗄 Keep me",
         )
+
+        # Delete failure falls back to rename with 🗄
+        bot._app.bot.create_forum_topic = AsyncMock(return_value=SimpleNamespace(message_thread_id=78))
+        bot._app.bot.delete_forum_topic = AsyncMock(side_effect=RuntimeError("boom"))
+        bot._app.bot.edit_forum_topic.reset_mock()
+        await bot.create_task("Fallback close")
+        closed_fb = await bot.close_task(78, chat_id=964804554)
+        assert closed_fb["status"] == "closed"
+        assert closed_fb["topic_deleted"] is False
+        bot._app.bot.edit_forum_topic.assert_awaited_once_with(
+            chat_id=964804554,
+            message_thread_id=78,
+            name="🗄 Fallback close",
+        )
+
+    @pytest.mark.asyncio
+    async def test_close_task_supergroup_explicit_delete(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=-1005641124418, allowed="")
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Group task")
+        closed = await bot.close_task(77, chat_id=-1005641124418, delete=True)
+        assert closed["topic_deleted"] is True
+        bot._app.bot.delete_forum_topic.assert_awaited_once_with(
+            chat_id=-1005641124418,
+            message_thread_id=77,
+        )
+        bot._app.bot.close_forum_topic.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_private_chat_topics_preferred_when_enabled_even_with_supergroup(self, tmp_path):
