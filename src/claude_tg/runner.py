@@ -1,14 +1,29 @@
-"""Claude Code CLI subprocess manager with persistent streaming process."""
+"""Claude Code runner backed by the official claude-agent-sdk."""
 import asyncio
 import json
 import logging
 import os
-import signal
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    CLIConnectionError,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ProcessError,
+    ResultMessage,
+    StreamEvent,
+    SystemMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 
 from .header_proxy import HeaderCaptureProxy
 
@@ -85,6 +100,127 @@ class StreamParser:
         elif event_type == "result":
             return self._parse_result(data)
         return None
+
+    def parse_sdk(self, message: Any) -> RunnerEvent | None:
+        """Parse a typed message from claude-agent-sdk."""
+        if isinstance(message, SystemMessage):
+            return self._parse_system({"subtype": message.subtype, **(message.data or {})})
+        if isinstance(message, StreamEvent):
+            return self._parse_stream_event({"event": message.event or {}})
+        if isinstance(message, AssistantMessage):
+            return self._parse_sdk_assistant(message)
+        if isinstance(message, UserMessage):
+            return self._parse_sdk_user(message)
+        if isinstance(message, ResultMessage):
+            return self._parse_sdk_result(message)
+        return None
+
+    def _parse_sdk_assistant(self, msg: AssistantMessage) -> RunnerEvent | None:
+        usage = msg.usage or {}
+        if isinstance(usage, dict):
+            turn_input = (
+                (usage.get("input_tokens") or 0)
+                + (usage.get("cache_read_input_tokens") or 0)
+                + (usage.get("cache_creation_input_tokens") or 0)
+            )
+            if turn_input > 0:
+                self._last_turn_input = turn_input
+
+        content = msg.content or []
+        for block in content:
+            if isinstance(block, ToolUseBlock):
+                self._saw_text_delta = False
+                return RunnerEvent(
+                    type=EventType.TOOL_USE,
+                    tool_name=block.name,
+                    tool_input=block.input or {},
+                    tool_id=block.id,
+                )
+        # Fallback for non-streaming responses (e.g. proxy fallback with stream=False)
+        # where Claude CLI emits full text in AssistantMessage with no text_delta.
+        if not self._saw_text_delta:
+            texts = [
+                block.text
+                for block in content
+                if isinstance(block, TextBlock) and block.text
+            ]
+            if texts:
+                return RunnerEvent(type=EventType.TEXT_DELTA, text="".join(texts))
+        return None
+
+    def _parse_sdk_user(self, msg: UserMessage) -> RunnerEvent | None:
+        content = msg.content
+        if not isinstance(content, list):
+            return None
+        for block in content:
+            if isinstance(block, ToolResultBlock):
+                raw = block.content
+                if raw is None:
+                    raw_str = ""
+                elif isinstance(raw, list):
+                    parts = []
+                    for p in raw:
+                        if not isinstance(p, dict):
+                            continue
+                        ptype = p.get("type")
+                        if ptype == "text":
+                            parts.append(p.get("text", ""))
+                        elif ptype == "image":
+                            src = p.get("source", {})
+                            mime = src.get("media_type", "image")
+                            parts.append(f"[{mime}]")
+                        else:
+                            parts.append(f"[{ptype}]")
+                    raw_str = "\n".join(parts) if parts else f"[multimodal:{len(content)}]"
+                elif isinstance(raw, str):
+                    raw_str = raw
+                else:
+                    raw_str = str(raw)
+                return RunnerEvent(
+                    type=EventType.TOOL_RESULT,
+                    text=raw_str,
+                    is_error=bool(block.is_error),
+                    tool_id=block.tool_use_id,
+                )
+        return None
+
+    def _parse_sdk_result(self, msg: ResultMessage) -> RunnerEvent:
+        model_usage = msg.model_usage or {}
+        for model_info in model_usage.values():
+            if isinstance(model_info, dict) and model_info.get("contextWindow"):
+                self._context_window = model_info["contextWindow"]
+                break
+        max_ctx = self._context_window
+
+        context_tokens = self._last_turn_input
+        if not context_tokens:
+            usage = msg.usage or {}
+            num_turns = msg.num_turns or 1
+            total_input = (
+                (usage.get("input_tokens") or 0)
+                + (usage.get("cache_read_input_tokens") or 0)
+                + (usage.get("cache_creation_input_tokens") or 0)
+            )
+            if total_input > 0 and num_turns > 0:
+                context_tokens = total_input // num_turns
+
+        used_pct = None
+        if context_tokens > 0:
+            used_pct = min(round(context_tokens / max_ctx * 100), 100.0)
+
+        self._last_turn_input = 0
+        self._saw_text_delta = False
+
+        return RunnerEvent(
+            type=EventType.RESULT,
+            session_id=msg.session_id or "",
+            duration_ms=msg.duration_ms or 0,
+            num_turns=msg.num_turns or 0,
+            cost_usd=msg.total_cost_usd or 0.0,
+            text=msg.result or "",
+            is_error=bool(msg.is_error),
+            context_pct=used_pct,
+        )
 
     def _parse_system(self, data: dict) -> RunnerEvent | None:
         subtype = data.get("subtype")
@@ -279,14 +415,12 @@ def _discover_mcp_servers(work_dir: str) -> list[str]:
 
 
 class ClaudeRunner:
-    """Manages a persistent Claude Code CLI subprocess with streaming I/O.
+    """Manages a persistent Claude Code session via the official claude-agent-sdk.
 
-    Uses --input-format stream-json to keep a single process alive across
-    multiple conversation turns, eliminating per-turn startup overhead.
-    New messages are written to stdin as NDJSON; events are read from stdout.
-
-    A background task continuously reads stdout into an asyncio.Queue,
-    preventing pipe buffer deadlocks when injected turns produce unread output.
+    Keeps a single ClaudeSDKClient connected across multiple conversation turns,
+    eliminating per-turn startup overhead. A background task continuously reads
+    messages into an asyncio.Queue so orphan turns from mid-turn injections are
+    never lost or deadlocked.
     """
 
     def __init__(self, work_dir: str, model: str | None = None, max_budget: float | None = None,
@@ -303,23 +437,33 @@ class ClaudeRunner:
         self.env_overrides: dict[str, str] = dict(env_overrides or {})
         self.session_state_path: Path | None = Path(session_state_path) if session_state_path else None
         self.session_id: str | None = self._load_persisted_session()
-        self.process: asyncio.subprocess.Process | None = None
+        self._client: ClaudeSDKClient | None = None
+        self._connected: bool = False
         self.is_processing = False
         self._parser = StreamParser()
         self._event_queue: asyncio.Queue[RunnerEvent | _EOF | _Error | _Cancelled] = asyncio.Queue()
         self._reader_task: asyncio.Task | None = None
         self._header_proxy: HeaderCaptureProxy | None = None
         self._start_lock: asyncio.Lock = asyncio.Lock()
+        self._stderr_lines: deque[str] = deque(maxlen=50)
+
+    def _on_stderr_line(self, line: str) -> None:
+        cleaned = (line or "").strip()
+        if cleaned:
+            self._stderr_lines.append(cleaned)
+
+    def _recent_stderr(self) -> str:
+        return "\n".join(self._stderr_lines)[-2000:].strip()
 
     @property
     def start_lock(self) -> asyncio.Lock:
-        """Lock guarding Claude CLI process creation (shared with auto-updater)."""
+        """Lock guarding Claude client creation (shared with auto-updater)."""
         return self._start_lock
 
     @property
     def process_alive(self) -> bool:
-        """True if the Claude subprocess is running."""
-        return self.process is not None and self.process.returncode is None
+        """True if the SDK client is connected."""
+        return self._connected and self._client is not None
 
     def _load_persisted_session(self) -> str | None:
         if not self.session_state_path or not self.session_state_path.exists():
@@ -362,65 +506,24 @@ class ClaudeRunner:
         self._clear_persisted_session()
 
     async def _ensure_process(self):
-        """Start Claude process if not already running."""
-        if self.process_alive:
+        """Start and connect ClaudeSDKClient if not already running."""
+        if self.process_alive and self._client is not None:
             return
 
         async with self._start_lock:
-            if self.process_alive:
+            if self.process_alive and self._client is not None:
                 return
             await self._spawn_process()
 
-    async def _spawn_process(self):
-        """Spawn a new Claude CLI subprocess (caller holds _start_lock)."""
-
-        # Clean up old reader task
-        if self._reader_task and not self._reader_task.done():
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-            self._reader_task = None
-
-        # Clear stale queue items from previous process
-        while not self._event_queue.empty():
-            try:
-                self._event_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-        cmd = [
-            "claude",
-            "-p",
-            "--output-format", "stream-json",
-            "--input-format", "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]
-
-        # Seamless: всегда пропускаем пермишены — интерактивные промпты в Telegram
-        # некуда нажать (ловушка). Под root Claude Code блокирует
-        # --dangerously-skip-permissions, но IS_SANDBOX=1 снимает блокировку
-        # (env выставляется ниже при запуске процесса).
-        cmd.append("--dangerously-skip-permissions")
-
-        if self.session_id:
-            cmd.extend(["--resume", self.session_id])
-        if self.model:
-            cmd.extend(["--model", self.model])
-        if self.ultracode:
-            # ultracode → xhigh + dynamic workflow orchestration, via the
-            # session settings key (the headless --effort flag rejects "ultracode").
-            cmd.extend(["--settings", '{"ultracode": true}'])
-        elif self.effort:
-            cmd.extend(["--effort", self.effort])
-        if self.max_budget:
-            cmd.extend(["--max-budget-usd", str(self.max_budget)])
-
-        # IS_SANDBOX=1 разрешает --dangerously-skip-permissions под root.
-        proc_env = {**os.environ, "IS_SANDBOX": "1", **self.env_overrides}
-        upstream_base = proc_env.get("ANTHROPIC_BASE_URL", "").strip()
+    async def _build_options(self) -> ClaudeAgentOptions:
+        """Build ClaudeAgentOptions preserving header proxy, permissions, and settings."""
+        # IS_SANDBOX=1 разрешает bypassPermissions под root.
+        proc_env = {"IS_SANDBOX": "1", **self.env_overrides}
+        upstream_base = (
+            proc_env.get("ANTHROPIC_BASE_URL")
+            or os.environ.get("ANTHROPIC_BASE_URL")
+            or ""
+        ).strip()
         if upstream_base.startswith(("http://", "https://")):
             if self._header_proxy is None or self._header_proxy.upstream_url != upstream_base.rstrip("/"):
                 if self._header_proxy is not None:
@@ -431,79 +534,81 @@ class ClaudeRunner:
             except Exception as e:
                 logger.warning("HeaderCaptureProxy failed to start, using direct URL: %s", e)
 
-        self.process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return ClaudeAgentOptions(
             cwd=self.work_dir,
+            # Keep the default Claude Code system prompt & user/project/local settings.
+            system_prompt={"type": "preset", "preset": "claude_code"},
+            setting_sources=["user", "project", "local"],
+            permission_mode="bypassPermissions",
+            include_partial_messages=True,
+            max_buffer_size=100 * 1024 * 1024,  # 100MB for large tool outputs / images
+            model=self.model or None,
+            effort=None if self.ultracode else (self.effort or None),
+            settings='{"ultracode": true}' if self.ultracode else None,
+            max_budget_usd=self.max_budget if self.max_budget else None,
+            resume=self.session_id or None,
             env=proc_env,
-            limit=100 * 1024 * 1024,  # 100MB
+            stderr=self._on_stderr_line,
         )
-        logger.info("Started Claude process pid=%s", self.process.pid)
 
-        # Start background stdout reader
+    async def _spawn_process(self):
+        """Connect a new ClaudeSDKClient (caller holds _start_lock)."""
+        await self._cleanup_reader()
+
+        # Disconnect stale client if any
+        if self._client is not None:
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+            self._client = None
+            self._connected = False
+
+        # Clear stale queue items and stderr buffer from previous process
+        while not self._event_queue.empty():
+            try:
+                self._event_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._stderr_lines.clear()
+
+        options = await self._build_options()
+        client = ClaudeSDKClient(options=options)
+        await client.connect()
+        self._client = client
+        self._connected = True
+        logger.info("Started Claude SDK client (resume=%s)", self.session_id or "new")
+
         self._reader_task = asyncio.create_task(
-            self._stdout_reader(), name=f"stdout-reader-{self.process.pid}"
+            self._message_reader(), name="sdk-reader"
         )
 
-    async def _send_stdin(self, text: str):
-        """Write a user message to stdin as NDJSON."""
-        if not self.process_alive or not self.process.stdin:
+    async def _send_prompt(self, text: str):
+        """Send a user message through ClaudeSDKClient."""
+        if not self._client or not self.process_alive:
             raise RuntimeError("Process not alive")
+        await self._client.query(text)
 
-        msg = json.dumps({
-            "type": "user",
-            "message": {"role": "user", "content": text}
-        }, ensure_ascii=False) + "\n"
-
-        self.process.stdin.write(msg.encode())
-        await self.process.stdin.drain()
-
-    async def _stdout_reader(self):
-        """Background task: continuously read stdout into _event_queue.
-
-        Runs for the entire lifetime of the subprocess. Ensures the pipe
-        is always being drained, preventing buffer-full deadlocks.
-        """
+    async def _message_reader(self):
+        """Background task: continuously read SDK messages into _event_queue."""
+        client = self._client
+        if client is None:
+            return
         try:
-            while True:
-                line = await self.process.stdout.readline()
-                if not line:  # EOF — process exited
-                    await self.process.wait()
-                    stderr_text = ""
-                    # Always read stderr — CLI may write errors even with rc=0
-                    try:
-                        stderr_bytes = await self.process.stderr.read()
-                        stderr_text = stderr_bytes.decode().strip()[:2000] if stderr_bytes else ""
-                    except Exception:
-                        pass
-                    await self._event_queue.put(
-                        _EOF(stderr=stderr_text, returncode=self.process.returncode or 0)
-                    )
-                    return
-
-                line_str = line.decode().strip()
-                if not line_str:
-                    continue
-
+            async for msg in client.receive_messages():
                 try:
-                    data = json.loads(line_str)
-                except json.JSONDecodeError:
-                    await self._event_queue.put(
-                        RunnerEvent(type=EventType.TEXT_DELTA, text=line_str)
-                    )
-                    continue
-
-                try:
-                    event = self._parser.parse(data)
+                    event = self._parser.parse_sdk(msg)
                 except Exception as e:
-                    logger.warning("Failed to parse stream event (%s): %s", e, line_str[:200])
+                    logger.warning("Failed to parse SDK message (%s): %r", e, msg)
                     continue
 
                 if event:
                     if event.type == EventType.TOOL_USE:
-                        logger.info("Tool call: %s(%s)", event.tool_name, json.dumps(event.tool_input, ensure_ascii=False)[:200])
+                        logger.info(
+                            "Tool call: %s(%s)",
+                            event.tool_name,
+                            json.dumps(event.tool_input, ensure_ascii=False)[:200],
+                        )
                     elif event.type == EventType.TOOL_RESULT:
                         status = "error" if event.is_error else "ok"
                         logger.info("Tool result: %s (%s, %d chars)", event.tool_name, status, len(event.text))
@@ -514,10 +619,21 @@ class ClaudeRunner:
                     if event.type == EventType.RESULT and not event.model and self._header_proxy:
                         event.model = self._header_proxy.consume_last_routed_model() or ""
                     await self._event_queue.put(event)
+
+            # Stream ended (EOF)
+            self._connected = False
+            await self._event_queue.put(_EOF(stderr=self._recent_stderr(), returncode=0))
         except asyncio.CancelledError:
             return
+        except ProcessError as e:
+            self._connected = False
+            logger.error("Claude SDK process error: %s", e)
+            stderr_text = (getattr(e, "stderr", None) or self._recent_stderr() or str(e))[:2000]
+            rc = getattr(e, "exit_code", None)
+            await self._event_queue.put(_EOF(stderr=stderr_text, returncode=rc if rc is not None else 1))
         except Exception as e:
-            logger.error("Background reader crashed: %s", e)
+            self._connected = False
+            logger.error("Background SDK reader crashed: %s", e)
             await self._event_queue.put(_Error(message=str(e)))
 
     async def _read_until_result(self) -> AsyncIterator[RunnerEvent]:
@@ -597,19 +713,19 @@ class ClaudeRunner:
     async def run(self, prompt: str) -> AsyncIterator[RunnerEvent]:
         """Send prompt and yield events until turn completes (RESULT).
 
-        The process is kept alive after RESULT for subsequent calls.
-        If the process died, a new one is started automatically.
+        The SDK client is kept connected after RESULT for subsequent calls.
+        If the process died, a new client is started automatically.
         Caller manages is_processing flag.
         """
         try:
             await self._ensure_process()
             await self._drain_pending()
-            await self._send_stdin(prompt)
+            await self._send_prompt(prompt)
             async for event in self._read_until_result():
                 yield event
 
-        except (BrokenPipeError, ConnectionResetError) as e:
-            logger.error("Process pipe error: %s", e)
+        except (BrokenPipeError, ConnectionResetError, CLIConnectionError) as e:
+            logger.error("Claude SDK connection error: %s", e)
             yield RunnerEvent(
                 type=EventType.TEXT_DELTA,
                 text=f"\n❌ Process error: {e}",
@@ -617,18 +733,19 @@ class ClaudeRunner:
 
         finally:
             if not self.process_alive:
-                self.process = None
+                self._connected = False
+                self._client = None
 
     async def inject(self, prompt: str) -> None:
-        """Send a message to the running process mid-turn.
+        """Send a message to the running client mid-turn.
 
         The CLI queues it and processes after the current turn.
         Orphaned turn events are safely consumed by the background
         reader into the queue and drained on the next run() call.
         """
-        if not self.process_alive:
+        if not self.process_alive or self._client is None:
             raise RuntimeError("Cannot inject: process not alive")
-        await self._send_stdin(prompt)
+        await self._send_prompt(prompt)
         logger.info("Injected mid-turn message (%d chars)", len(prompt))
 
     async def _cleanup_reader(self):
@@ -642,19 +759,21 @@ class ClaudeRunner:
         self._reader_task = None
 
     async def cancel(self) -> None:
-        """Kill the running process (hard stop)."""
-        if not self.process:
+        """Stop the running turn and disconnect using the public SDK API."""
+        if self._client is None and not self._connected:
             return
         await self._cleanup_reader()
+        client = self._client
         try:
-            self.process.send_signal(signal.SIGTERM)
-            try:
-                await asyncio.wait_for(self.process.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-        except ProcessLookupError:
-            pass
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.interrupt(), timeout=2.0)
+                except Exception as e:
+                    logger.debug("Ignoring interrupt error during cancel: %s", e)
+                try:
+                    await client.disconnect()
+                except Exception as e:
+                    logger.debug("Ignoring disconnect error during cancel: %s", e)
         finally:
             if self._header_proxy:
                 self._header_proxy.clear()
@@ -665,31 +784,26 @@ class ClaudeRunner:
                     break
             await self._event_queue.put(_Cancelled())
             self.is_processing = False
-            self.process = None
+            self._connected = False
+            self._client = None
 
     async def stop(self) -> None:
-        """Gracefully stop the process by closing stdin."""
-        if not self.process_alive:
+        """Gracefully disconnect the SDK client."""
+        if self._client is None and not self._connected:
             if self._header_proxy:
                 self._header_proxy.clear()
-            self.process = None
+            self._client = None
             return
+        client = self._client
         try:
-            self.process.stdin.close()
-            try:
-                await asyncio.wait_for(self.process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-        except Exception:
-            if self.process:
-                try:
-                    self.process.kill()
-                except ProcessLookupError:
-                    pass
+            if client is not None:
+                await client.disconnect()
+        except Exception as e:
+            logger.debug("Error during stop(): %s", e)
         finally:
             await self._cleanup_reader()
             if self._header_proxy:
                 self._header_proxy.clear()
             self.is_processing = False
-            self.process = None
+            self._connected = False
+            self._client = None

@@ -395,12 +395,9 @@ class ClaudeTelegramBot:
         try:
             chats = list(self._chats.values()) or [chat]
             processing_chats = [c for c in chats if c.runner.is_processing]
-            active = processing_chats[0] if processing_chats else chat
-            pid = active.runner.process.pid if active.runner.process_alive else None
             TURN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = TURN_STATE_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps({
-                "pid": pid,
                 "is_processing": bool(processing_chats),
                 "turn_started": max((c.turn_started for c in chats), default=0.0),
                 "last_event": max((c.turn_last_event for c in chats), default=0.0),

@@ -168,32 +168,29 @@ async def test_proxy_ignores_unknown_and_returns_502_on_unreachable():
 
 
 @pytest.mark.asyncio
-async def test_stdout_reader_attaches_routed_model_to_result():
+async def test_message_reader_attaches_routed_model_to_result():
+    from claude_agent_sdk import ResultMessage
+
     runner = ClaudeRunner("/tmp")
     proxy = HeaderCaptureProxy("http://127.0.0.1:8400")
     proxy.last_routed_model = "gemini-4-hydrogen-high"
     runner._header_proxy = proxy
 
-    result_line = json.dumps({
-        "type": "result",
-        "subtype": "success",
-        "is_error": False,
-        "duration_ms": 51000,
-        "num_turns": 11,
-        "total_cost_usd": 0.01,
-        "session_id": "s1",
-        "result": "ok",
-    }).encode() + b"\n"
+    async def fake_receive():
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=51000,
+            duration_api_ms=40000,
+            is_error=False,
+            num_turns=11,
+            session_id="s1",
+            total_cost_usd=0.01,
+            result="ok",
+        )
 
-    stdout = asyncio.StreamReader()
-    stdout.feed_data(result_line)
-    stdout.feed_eof()
-
-    stderr = asyncio.StreamReader()
-    stderr.feed_eof()
-
-    runner.process = SimpleNamespace(stdout=stdout, stderr=stderr, pid=1, returncode=0, wait=AsyncMock(return_value=0))
-    await runner._stdout_reader()
+    runner._client = SimpleNamespace(receive_messages=fake_receive)
+    runner._connected = True
+    await runner._message_reader()
 
     event = runner._event_queue.get_nowait()
     assert event.type == EventType.RESULT

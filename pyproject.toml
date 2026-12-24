@@ -13,6 +13,7 @@ dependencies = [
     "python-telegram-bot>=21.0",
     "mcp>=1.0,<2",
     "groq>=0.4",
+    "claude-agent-sdk>=0.2.204",
 ]
 
 [project.scripts]

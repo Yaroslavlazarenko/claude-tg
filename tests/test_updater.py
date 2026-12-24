@@ -187,7 +187,8 @@ class TestBotUpdateCycle:
     @pytest.mark.asyncio
     async def test_skips_when_live_process_recently_active(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot.runner.process = SimpleNamespace(returncode=None, pid=999)
+        bot.runner._client = SimpleNamespace()
+        bot.runner._connected = True
         bot._last_activity = time.time()
         check = UpdateCheck(
             install=ClaudeInstall(kind="npm", package="@anthropic-ai/claude-code", version="2.1.336"),
@@ -206,7 +207,8 @@ class TestBotUpdateCycle:
     @pytest.mark.asyncio
     async def test_stops_idle_process_preserves_session_and_notifies(self, tmp_path):
         bot = self._make_bot(tmp_path, notify=True)
-        bot.runner.process = SimpleNamespace(returncode=None, pid=999)
+        bot.runner._client = SimpleNamespace()
+        bot.runner._connected = True
         bot.runner.session_id = "sess-123"
         bot._last_activity = time.time() - 600
         bot.runner.stop = AsyncMock()

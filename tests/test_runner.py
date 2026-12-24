@@ -318,4 +318,93 @@ class TestEventQueue:
         })
         assert dup is None
 
+    def test_parse_sdk_messages(self):
+        from claude_agent_sdk import (
+            AssistantMessage,
+            ResultMessage,
+            StreamEvent,
+            SystemMessage,
+            TextBlock,
+            ToolResultBlock,
+            ToolUseBlock,
+            UserMessage,
+        )
+
+        parser = StreamParser()
+
+        ev = parser.parse_sdk(SystemMessage(subtype="init", data={"session_id": "s-sdk"}))
+        assert ev is not None and ev.type == EventType.INIT and ev.session_id == "s-sdk"
+
+        ev = parser.parse_sdk(
+            SystemMessage(
+                subtype="compact_boundary",
+                data={"compact_metadata": {"pre_tokens": 50000, "post_tokens": 12000}},
+            )
+        )
+        assert ev is not None and ev.type == EventType.TEXT_DELTA and "50,000" in ev.text
+
+        # Non-streaming fallback via AssistantMessage
+        ev = parser.parse_sdk(AssistantMessage(content=[TextBlock(text="Fallback reply")], model="m"))
+        assert ev is not None and ev.type == EventType.TEXT_DELTA and ev.text == "Fallback reply"
+
+        # Streaming delta suppresses AssistantMessage text duplication
+        ev = parser.parse_sdk(
+            StreamEvent(
+                uuid="u1",
+                session_id="s-sdk",
+                event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}},
+            )
+        )
+        assert ev is not None and ev.type == EventType.TEXT_DELTA and ev.text == "Hi"
+        dup = parser.parse_sdk(AssistantMessage(content=[TextBlock(text="Hi")], model="m"))
+        assert dup is None
+
+        # ToolUseBlock resets _saw_text_delta
+        ev = parser.parse_sdk(
+            AssistantMessage(
+                content=[ToolUseBlock(id="t1", name="Bash", input={"command": "ls"})],
+                model="m",
+                usage={"input_tokens": 1000, "cache_read_input_tokens": 49000},
+            )
+        )
+        assert ev is not None and ev.type == EventType.TOOL_USE and ev.tool_name == "Bash"
+
+        # ToolResultBlock (including multimodal)
+        ev = parser.parse_sdk(
+            UserMessage(
+                content=[
+                    ToolResultBlock(
+                        tool_use_id="t1",
+                        content=[
+                            {"type": "text", "text": "ok"},
+                            {"type": "image", "source": {"media_type": "image/png"}},
+                        ],
+                        is_error=False,
+                    )
+                ]
+            )
+        )
+        assert ev is not None and ev.type == EventType.TOOL_RESULT
+        assert "ok" in ev.text and "[image/png]" in ev.text
+
+        # ResultMessage computes context_pct from last turn input and model_usage
+        ev = parser.parse_sdk(
+            ResultMessage(
+                subtype="success",
+                duration_ms=1234,
+                duration_api_ms=1000,
+                is_error=False,
+                num_turns=2,
+                session_id="s-sdk",
+                total_cost_usd=0.05,
+                result="done",
+                model_usage={"m": {"contextWindow": 200000}},
+            )
+        )
+        assert ev is not None and ev.type == EventType.RESULT
+        assert ev.session_id == "s-sdk"
+        assert ev.context_pct == 25.0
+        assert ev.cost_usd == 0.05
+        assert ev.text == "done"
+
 
