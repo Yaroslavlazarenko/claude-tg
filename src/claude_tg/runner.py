@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from claude_agent_sdk import (
+    TERMINAL_TASK_STATUSES,
     AssistantMessage,
     CLIConnectionError,
     ClaudeAgentOptions,
@@ -54,6 +56,7 @@ class RunnerEvent:
     cost_usd: float = 0.0
     context_pct: float | None = None
     model: str = ""
+    active_bg_tasks: int = 0
 
 
 # Queue sentinel types — signal EOF or errors from the background reader.
@@ -415,6 +418,35 @@ def _discover_mcp_servers(work_dir: str) -> list[str]:
     return sorted(servers)
 
 
+_ASYNC_AGENT_ID_RE = re.compile(r"\bagentId\s*:\s*([A-Za-z0-9_-]+)")
+_MAX_TRACKED_TOOL_NAMES = 200
+_MAX_ENDED_BG_TASKS = 200
+
+
+def _parse_async_agent_launch(text: str) -> tuple[bool, str]:
+    """Return (is_async_launch, agent_or_task_id) from an Agent/Task tool result."""
+    if not text:
+        return False, ""
+    if "Async agent launched successfully" in text:
+        match = _ASYNC_AGENT_ID_RE.search(text)
+        return True, (match.group(1) if match else "")
+    if "async_launched" in text:
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("status") == "async_launched":
+            aid = str(
+                payload.get("agentId")
+                or payload.get("agent_id")
+                or payload.get("task_id")
+                or payload.get("taskId")
+                or ""
+            ).strip()
+            return True, aid
+    return False, ""
+
+
 class ClaudeRunner:
     """Manages a persistent Claude Code session via the official claude-agent-sdk.
 
@@ -450,6 +482,151 @@ class ClaudeRunner:
         self._start_lock: asyncio.Lock = asyncio.Lock()
         self._stderr_lines: deque[str] = deque(maxlen=50)
         self._mcp_fingerprint: str = ""
+        # Active background tasks/subagents (task_id -> tool_use_id)
+        self._active_bg_tasks: dict[str, str] = {}
+        self._ended_bg_tasks: deque[str] = deque(maxlen=_MAX_ENDED_BG_TASKS)
+        self._recent_tool_names: dict[str, str] = {}
+        self._bg_tasks_last_cleared_at: float = 0.0
+
+    def has_active_background_tasks(self) -> bool:
+        """True if one or more background Agent/Task sub-tasks have not finished yet."""
+        return bool(self._active_bg_tasks)
+
+    def active_background_task_ids(self) -> frozenset[str]:
+        """Snapshot of currently active background task IDs."""
+        return frozenset(self._active_bg_tasks)
+
+    @property
+    def bg_tasks_last_cleared_at(self) -> float:
+        """Monotonic timestamp when the last active background task finished."""
+        return self._bg_tasks_last_cleared_at
+
+    def clear_background_tasks(self) -> None:
+        """Reset all tracked background task state (on cancel/stop/EOF/respawn)."""
+        self._active_bg_tasks.clear()
+        self._ended_bg_tasks.clear()
+        self._recent_tool_names.clear()
+        self._bg_tasks_last_cleared_at = 0.0
+
+    def _remember_ended_bg_task(self, task_id: str) -> None:
+        if not task_id:
+            return
+        if task_id in self._ended_bg_tasks:
+            try:
+                self._ended_bg_tasks.remove(task_id)
+            except ValueError:
+                pass
+        self._ended_bg_tasks.append(task_id)
+
+    def _mark_bg_task_started(self, task_id: str, tool_use_id: str = "") -> None:
+        key = (task_id or tool_use_id).strip()
+        tid = (tool_use_id or "").strip()
+        if not key:
+            return
+        if key in self._ended_bg_tasks:
+            try:
+                self._ended_bg_tasks.remove(key)
+            except ValueError:
+                pass
+        # Upgrade a temporary tool_use_id entry once the canonical task_id arrives.
+        if task_id and tid and tid != key and tid in self._active_bg_tasks:
+            self._active_bg_tasks.pop(tid, None)
+        existing = self._active_bg_tasks.get(key)
+        if existing is None:
+            self._active_bg_tasks[key] = tid
+            logger.info(
+                "Background task started: %s (tool_id=%s, active=%d)",
+                key,
+                tid or "-",
+                len(self._active_bg_tasks),
+            )
+        elif tid and not existing:
+            self._active_bg_tasks[key] = tid
+
+    def _mark_bg_task_finished(
+        self, task_id: str = "", tool_use_id: str = "", status: str = ""
+    ) -> None:
+        key = (task_id or "").strip()
+        tid = (tool_use_id or "").strip()
+        to_remove: list[str] = []
+        if key and key in self._active_bg_tasks:
+            to_remove.append(key)
+        if tid:
+            for active_key, active_tid in list(self._active_bg_tasks.items()):
+                if active_key not in to_remove and (active_key == tid or active_tid == tid):
+                    to_remove.append(active_key)
+        for rem in to_remove:
+            self._active_bg_tasks.pop(rem, None)
+            self._remember_ended_bg_task(rem)
+        if key and key not in to_remove:
+            self._remember_ended_bg_task(key)
+        if to_remove:
+            if not self._active_bg_tasks:
+                self._bg_tasks_last_cleared_at = time.monotonic()
+            logger.info(
+                "Background task finished: %s (status=%s, active=%d)",
+                ",".join(to_remove),
+                status or "-",
+                len(self._active_bg_tasks),
+            )
+
+    def _track_background_task_message(self, msg: Any) -> None:
+        """Update active background task tracking from SDK SystemMessage lifecycle events."""
+        if not isinstance(msg, SystemMessage):
+            return
+        subtype = getattr(msg, "subtype", None)
+        if subtype not in ("task_started", "task_notification", "task_updated"):
+            return
+        raw = getattr(msg, "data", None)
+        data = raw if isinstance(raw, dict) else {}
+        task_id = str(getattr(msg, "task_id", None) or data.get("task_id") or "").strip()
+        tool_use_id = str(getattr(msg, "tool_use_id", None) or data.get("tool_use_id") or "").strip()
+
+        if subtype == "task_started":
+            self._mark_bg_task_started(task_id, tool_use_id)
+        elif subtype == "task_notification":
+            status = str(getattr(msg, "status", None) or data.get("status") or "").strip().lower()
+            if status in TERMINAL_TASK_STATUSES:
+                self._mark_bg_task_finished(task_id, tool_use_id, status)
+        elif subtype == "task_updated":
+            patch = getattr(msg, "patch", None)
+            if not isinstance(patch, dict):
+                raw_patch = data.get("patch")
+                patch = raw_patch if isinstance(raw_patch, dict) else {}
+            status = str(getattr(msg, "status", None) or patch.get("status") or "").strip().lower()
+            if status in TERMINAL_TASK_STATUSES:
+                self._mark_bg_task_finished(task_id, "", status)
+
+    def _record_tool_event(self, event: RunnerEvent) -> None:
+        """Track Agent/Task tool calls and results as a fallback for async launches."""
+        if event.type == EventType.TOOL_USE:
+            if event.tool_id and event.tool_name:
+                self._recent_tool_names[event.tool_id] = event.tool_name
+                if len(self._recent_tool_names) > _MAX_TRACKED_TOOL_NAMES:
+                    oldest = next(iter(self._recent_tool_names))
+                    self._recent_tool_names.pop(oldest, None)
+            return
+        if event.type != EventType.TOOL_RESULT:
+            return
+        tool_name = self._recent_tool_names.pop(event.tool_id, "") if event.tool_id else ""
+        if tool_name in ("Agent", "Task"):
+            if event.is_error:
+                self._mark_bg_task_finished(tool_use_id=event.tool_id, status="failed")
+                return
+            is_async, aid = _parse_async_agent_launch(event.text)
+            if is_async:
+                key = aid or event.tool_id
+                if key and key not in self._ended_bg_tasks:
+                    self._mark_bg_task_started(key, event.tool_id)
+            else:
+                # Synchronous Agent/Task already finished inside this tool call.
+                self._mark_bg_task_finished(tool_use_id=event.tool_id, status="completed")
+        elif not event.is_error and event.text:
+            is_async, aid = _parse_async_agent_launch(event.text)
+            if is_async:
+                key = aid or event.tool_id
+                if key and key not in self._ended_bg_tasks:
+                    self._mark_bg_task_started(key, event.tool_id)
 
     def _on_stderr_line(self, line: str) -> None:
         cleaned = (line or "").strip()
@@ -657,6 +834,7 @@ class ClaudeRunner:
             except asyncio.QueueEmpty:
                 break
         self._stderr_lines.clear()
+        self.clear_background_tasks()
 
         options = await self._build_options()
         # Capture fingerprint before connect() so concurrent updates during startup
@@ -690,6 +868,7 @@ class ClaudeRunner:
             return
         try:
             async for msg in client.receive_messages():
+                self._track_background_task_message(msg)
                 try:
                     event = self._parser.parse_sdk(msg)
                 except Exception as e:
@@ -697,6 +876,7 @@ class ClaudeRunner:
                     continue
 
                 if event:
+                    self._record_tool_event(event)
                     if event.type == EventType.TOOL_USE:
                         logger.info(
                             "Tool call: %s(%s)",
@@ -711,23 +891,28 @@ class ClaudeRunner:
                             self.session_id = event.session_id
                             self.fork_session = False
                             self._save_persisted_session(event.session_id)
-                    if event.type == EventType.RESULT and not event.model and self._header_proxy:
-                        event.model = self._header_proxy.consume_last_routed_model() or ""
+                    if event.type == EventType.RESULT:
+                        event.active_bg_tasks = len(self._active_bg_tasks)
+                        if not event.model and self._header_proxy:
+                            event.model = self._header_proxy.consume_last_routed_model() or ""
                     await self._event_queue.put(event)
 
             # Stream ended (EOF)
             self._connected = False
+            self.clear_background_tasks()
             await self._event_queue.put(_EOF(stderr=self._recent_stderr(), returncode=0))
         except asyncio.CancelledError:
             return
         except ProcessError as e:
             self._connected = False
+            self.clear_background_tasks()
             logger.error("Claude SDK process error: %s", e)
             stderr_text = (getattr(e, "stderr", None) or self._recent_stderr() or str(e))[:2000]
             rc = getattr(e, "exit_code", None)
             await self._event_queue.put(_EOF(stderr=stderr_text, returncode=rc if rc is not None else 1))
         except Exception as e:
             self._connected = False
+            self.clear_background_tasks()
             logger.error("Background SDK reader crashed: %s", e)
             await self._event_queue.put(_Error(message=str(e)))
 
@@ -856,6 +1041,7 @@ class ClaudeRunner:
     async def cancel(self) -> None:
         """Stop the running turn and disconnect using the public SDK API."""
         if self._client is None and not self._connected:
+            self.clear_background_tasks()
             return
         await self._cleanup_reader()
         client = self._client
@@ -878,6 +1064,7 @@ class ClaudeRunner:
                 except asyncio.QueueEmpty:
                     break
             await self._event_queue.put(_Cancelled())
+            self.clear_background_tasks()
             self.is_processing = False
             self._connected = False
             self._client = None
@@ -888,6 +1075,7 @@ class ClaudeRunner:
         if self._client is None and not self._connected:
             if self._header_proxy:
                 self._header_proxy.clear()
+            self.clear_background_tasks()
             self._client = None
             self._mcp_fingerprint = ""
             return
@@ -901,6 +1089,7 @@ class ClaudeRunner:
             await self._cleanup_reader()
             if self._header_proxy:
                 self._header_proxy.clear()
+            self.clear_background_tasks()
             self.is_processing = False
             self._connected = False
             self._client = None

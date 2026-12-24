@@ -1342,3 +1342,239 @@ class TestHeadlessBackgroundTasks:
         bot2._app.bot.edit_message_reply_markup.assert_not_awaited()
 
 
+class TestDeferredTaskDone:
+    """Prevent premature [TASK EVENT] status=done when background agents are active."""
+
+    @pytest.mark.asyncio
+    async def test_background_subagents_defer_done_until_final_orphan_turn(self, tmp_path):
+        from claude_tg.runner import EventType, RunnerEvent
+
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Investigate app", "Run parallel research")
+        task = bot._find_task(77)
+        main_chat = bot._chats[-1005641124418]
+        assert task is not None
+        ctx = SimpleNamespace(bot=bot._app.bot)
+
+        # Turn 1: launches 2 background agents and outputs interim waiting message
+        task.runner._mark_bg_task_started("a1", "call_1")
+        task.runner._mark_bg_task_started("a2", "call_2")
+
+        async def _turn1(prompt):
+            yield RunnerEvent(
+                type=EventType.TEXT_DELTA,
+                text="Запустил два параллельных исследования. Жду результаты обоих агентов.",
+            )
+            yield RunnerEvent(
+                type=EventType.RESULT,
+                text="Запустил два параллельных исследования. Жду результаты обоих агентов.",
+                duration_ms=2000,
+                num_turns=1,
+                active_bg_tasks=2,
+            )
+
+        task.runner.run = _turn1
+        task.runner.has_pending_events = lambda: False
+
+        with patch("claude_tg.bot.TelegramStream") as mock_stream_cls, \
+             patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls:
+            mock_subagent_cls.return_value = SimpleNamespace(
+                start=AsyncMock(),
+                finish=AsyncMock(),
+                finish_all=AsyncMock(),
+                tracks=lambda _: False,
+            )
+            fake_stream = SimpleNamespace(
+                bot=bot._app.bot,
+                chat_id=task.chat_id,
+                message_thread_id=task.thread_id,
+                is_headless=False,
+                start=AsyncMock(),
+                push_text=AsyncMock(),
+                push_tool_call=AsyncMock(),
+                push_tool_result=AsyncMock(),
+                start_new_message=AsyncMock(),
+                finalize=AsyncMock(),
+            )
+            mock_stream_cls.return_value = fake_stream
+            await bot._process_buffer(ctx, task)
+
+        # Must NOT transition to done or wake main chat prematurely
+        assert task.status == "working"
+        assert task.deferred_task_done is True
+        assert task.to_status_dict()["status"] == "working"
+        assert main_chat.buffer == []
+        assert task.runner.is_processing is False
+
+        # Orphan Turn 2: a1 finished, a2 still running -> still working, no done event
+        task.runner._mark_bg_task_finished("a1", "call_1", "completed")
+
+        async def _orphan_turn2():
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Первый агент готов, жду второй.")
+            yield RunnerEvent(
+                type=EventType.RESULT,
+                text="Первый агент готов, жду второй.",
+                duration_ms=1000,
+                num_turns=1,
+                active_bg_tasks=1,
+            )
+
+        await bot._stream_turn(_orphan_turn2(), fake_stream, chat=task)
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=True)
+        assert task.status == "working"
+        assert task.deferred_task_done is True
+        assert main_chat.buffer == []
+
+        # Orphan Turn 3: a2 finished, final report -> transitions to done & notifies ONCE
+        task.runner._mark_bg_task_finished("a2", "call_2", "completed")
+
+        async def _orphan_turn3():
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Финальный отчёт: баг найден и исправлен.")
+            yield RunnerEvent(
+                type=EventType.RESULT,
+                text="Финальный отчёт: баг найден и исправлен.",
+                duration_ms=3000,
+                num_turns=2,
+                active_bg_tasks=0,
+            )
+
+        await bot._stream_turn(_orphan_turn3(), fake_stream, chat=task)
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=True)
+        assert task.status == "done"
+        assert task.deferred_task_done is False
+        assert len(main_chat.buffer) == 1
+        assert "status=done" in main_chat.buffer[0]
+        assert "Финальный отчёт: баг найден и исправлен." in main_chat.buffer[0]
+        assert "Жду результаты обоих агентов" not in main_chat.buffer[0]
+
+        # Re-running finalize on already-done orphan turn must NOT duplicate notification
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=True)
+        assert len(main_chat.buffer) == 1
+
+    @pytest.mark.asyncio
+    async def test_race_snapshot_defers_done_even_if_bg_cleared_before_finally(self, tmp_path):
+        from claude_tg.runner import EventType, RunnerEvent
+
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Race test", "Check race")
+        task = bot._find_task(77)
+        main_chat = bot._chats[-1005641124418]
+        assert task is not None
+        ctx = SimpleNamespace(bot=bot._app.bot)
+
+        async def _turn_with_snapshot(prompt):
+            yield RunnerEvent(type=EventType.TEXT_DELTA, text="Waiting for agent...")
+            # Simulate task_notification clearing _active_bg_tasks AFTER RESULT was snapshotted
+            yield RunnerEvent(
+                type=EventType.RESULT,
+                text="Waiting for agent...",
+                duration_ms=500,
+                num_turns=1,
+                active_bg_tasks=1,
+            )
+
+        task.runner.run = _turn_with_snapshot
+        task.runner.has_pending_events = lambda: False
+
+        with patch("claude_tg.bot.TelegramStream") as mock_stream_cls, \
+             patch("claude_tg.bot.SubagentStreamer") as mock_subagent_cls:
+            mock_subagent_cls.return_value = SimpleNamespace(
+                start=AsyncMock(),
+                finish=AsyncMock(),
+                finish_all=AsyncMock(),
+                tracks=lambda _: False,
+            )
+            mock_stream_cls.return_value = SimpleNamespace(
+                bot=bot._app.bot,
+                chat_id=task.chat_id,
+                message_thread_id=task.thread_id,
+                is_headless=False,
+                start=AsyncMock(),
+                push_text=AsyncMock(),
+                push_tool_call=AsyncMock(),
+                push_tool_result=AsyncMock(),
+                start_new_message=AsyncMock(),
+                finalize=AsyncMock(),
+            )
+            await bot._process_buffer(ctx, task)
+
+        assert task.status == "working"
+        assert task.deferred_task_done is True
+        assert main_chat.buffer == []
+
+        # If no orphan turn ever follows, grace timeout safely finalizes done
+        task.deferred_done_since = 1.0
+        with patch("claude_tg.bot.time.monotonic", return_value=100.0):
+            await bot._maybe_finalize_deferred_task_done(task)
+        assert task.status == "done"
+        assert task.deferred_task_done is False
+        assert len(main_chat.buffer) == 1
+
+    @pytest.mark.asyncio
+    async def test_deferred_done_for_pending_events_and_buffer(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Pending test", "Check queue")
+        task = bot._find_task(77)
+        main_chat = bot._chats[-1005641124418]
+        assert task is not None
+        ctx = SimpleNamespace(bot=bot._app.bot)
+
+        task.status = "working"
+        task.last_reply = "Interim"
+        task.runner.has_pending_events = lambda: True
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=False)
+        assert task.status == "working"
+        assert task.deferred_task_done is True
+        assert main_chat.buffer == []
+
+        task.runner.has_pending_events = lambda: False
+        task.pending_injections = 1
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=False)
+        assert task.status == "working"
+        assert main_chat.buffer == []
+
+        task.pending_injections = 0
+        task.buffer.append("follow-up")
+        await bot._finalize_task_status_after_turn(ctx, task, got_result=True, from_orphan=False)
+        assert task.status == "working"
+        assert main_chat.buffer == []
+
+    @pytest.mark.asyncio
+    async def test_deferred_done_cleanup_on_close_and_dead_process(self, tmp_path):
+        bot = _make_bot(tmp_path)
+        bot._schedule_debounce = AsyncMock()
+        await bot.create_task("Cleanup test", "Work")
+        task = bot._find_task(77)
+        main_chat = bot._chats[-1005641124418]
+        assert task is not None
+
+        # Dead process cleanup
+        task.status = "working"
+        task.deferred_task_done = True
+        task.deferred_done_since = 10.0
+        task.last_result_bg_tasks = 2
+        task.runner._mark_bg_task_started("a1", "call_1")
+        await bot._maybe_clear_dead_deferred_task(task)
+        assert task.status == "idle"
+        assert task.deferred_task_done is False
+        assert task.last_result_bg_tasks == 0
+        assert not task.runner.has_active_background_tasks()
+        assert main_chat.buffer == []
+
+        # close_task cleanup
+        task.status = "working"
+        task.deferred_task_done = True
+        task.last_result_bg_tasks = 1
+        task.runner._mark_bg_task_started("a2", "call_2")
+        await bot.close_task(77)
+        assert task.status == "closed"
+        assert task.deferred_task_done is False
+        assert task.last_result_bg_tasks == 0
+        assert not task.runner.has_active_background_tasks()
+        assert main_chat.buffer == []
+
+
+

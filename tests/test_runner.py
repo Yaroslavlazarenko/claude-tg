@@ -408,3 +408,226 @@ class TestEventQueue:
         assert ev.text == "done"
 
 
+class TestBackgroundTaskTracking:
+    """Tests for tracking background Agent/Task lifecycle in ClaudeRunner."""
+
+    @pytest.mark.asyncio
+    async def test_sdk_task_lifecycle_and_result_snapshot(self):
+        from claude_agent_sdk import (
+            ResultMessage,
+            TaskNotificationMessage,
+            TaskStartedMessage,
+            TaskUpdatedMessage,
+        )
+
+        messages = [
+            TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id="agent_1",
+                description="Explore area 1",
+                uuid="u1",
+                session_id="s1",
+                tool_use_id="call_1",
+                task_type="local_agent",
+            ),
+            TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id="agent_2",
+                description="Explore area 2",
+                uuid="u2",
+                session_id="s1",
+                tool_use_id="call_2",
+                task_type="local_agent",
+            ),
+            ResultMessage(
+                subtype="success",
+                duration_ms=100,
+                duration_api_ms=90,
+                is_error=False,
+                num_turns=1,
+                session_id="s1",
+                total_cost_usd=0.01,
+                result="waiting for both agents",
+            ),
+            TaskNotificationMessage(
+                subtype="task_notification",
+                data={},
+                task_id="agent_1",
+                status="completed",
+                output_file="/tmp/a1.out",
+                summary="done 1",
+                uuid="u3",
+                session_id="s1",
+                tool_use_id="call_1",
+            ),
+            ResultMessage(
+                subtype="success",
+                duration_ms=100,
+                duration_api_ms=90,
+                is_error=False,
+                num_turns=1,
+                session_id="s1",
+                total_cost_usd=0.01,
+                result="waiting for agent 2",
+            ),
+            TaskUpdatedMessage(
+                subtype="task_updated",
+                data={"patch": {"status": "killed"}},
+                task_id="agent_2",
+                patch={"status": "killed"},
+                status="killed",
+                session_id="s1",
+                uuid="u4",
+            ),
+            ResultMessage(
+                subtype="success",
+                duration_ms=100,
+                duration_api_ms=90,
+                is_error=False,
+                num_turns=1,
+                session_id="s1",
+                total_cost_usd=0.02,
+                result="final report",
+            ),
+        ]
+
+        class _FakeClient:
+            async def receive_messages(self):
+                for m in messages:
+                    yield m
+
+        runner = ClaudeRunner("/tmp")
+        runner._client = _FakeClient()
+        runner._connected = True
+        await runner._message_reader()
+
+        results = []
+        while not runner._event_queue.empty():
+            item = runner._event_queue.get_nowait()
+            if isinstance(item, RunnerEvent) and item.type == EventType.RESULT:
+                results.append(item)
+
+        assert [r.active_bg_tasks for r in results] == [2, 1, 0]
+        assert not runner.has_active_background_tasks()
+
+    def test_async_agent_tool_result_fallback_and_dedup(self):
+        from claude_agent_sdk import TaskNotificationMessage, TaskStartedMessage
+
+        runner = ClaudeRunner("/tmp")
+
+        # Exact real format from Claude Code CLI
+        runner._record_tool_event(
+            RunnerEvent(type=EventType.TOOL_USE, tool_name="Agent", tool_id="call_1")
+        )
+        runner._record_tool_event(
+            RunnerEvent(
+                type=EventType.TOOL_RESULT,
+                tool_id="call_1",
+                text="Async agent launched successfully.\nagentId: abdd9d4084ba69beb (internal ID)",
+            )
+        )
+        # TaskStartedMessage with same agentId deduplicates cleanly
+        runner._track_background_task_message(
+            TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id="abdd9d4084ba69beb",
+                description="Explore",
+                uuid="u1",
+                session_id="s1",
+                tool_use_id="call_1",
+            )
+        )
+        assert runner.active_background_task_ids() == frozenset({"abdd9d4084ba69beb"})
+
+        # JSON async_launched format also works
+        runner._record_tool_event(
+            RunnerEvent(type=EventType.TOOL_USE, tool_name="Task", tool_id="call_2")
+        )
+        runner._record_tool_event(
+            RunnerEvent(
+                type=EventType.TOOL_RESULT,
+                tool_id="call_2",
+                text=json.dumps({"status": "async_launched", "agentId": "agent_json_2"}),
+            )
+        )
+        assert runner.active_background_task_ids() == frozenset(
+            {"abdd9d4084ba69beb", "agent_json_2"}
+        )
+
+        # Synchronous Agent result does not remain active
+        runner._record_tool_event(
+            RunnerEvent(type=EventType.TOOL_USE, tool_name="Agent", tool_id="call_sync")
+        )
+        runner._record_tool_event(
+            RunnerEvent(type=EventType.TOOL_RESULT, tool_id="call_sync", text="Done inline")
+        )
+        assert runner.active_background_task_ids() == frozenset(
+            {"abdd9d4084ba69beb", "agent_json_2"}
+        )
+
+        # Completed notification clears task and blocks stale duplicate TOOL_RESULT
+        runner._track_background_task_message(
+            TaskNotificationMessage(
+                subtype="task_notification",
+                data={},
+                task_id="abdd9d4084ba69beb",
+                status="completed",
+                output_file="/tmp/out",
+                summary="ok",
+                uuid="u2",
+                session_id="s1",
+                tool_use_id="call_1",
+            )
+        )
+        runner._record_tool_event(
+            RunnerEvent(
+                type=EventType.TOOL_RESULT,
+                tool_id="call_1",
+                text="Async agent launched successfully.\nagentId: abdd9d4084ba69beb",
+            )
+        )
+        assert runner.active_background_task_ids() == frozenset({"agent_json_2"})
+
+        # Resuming the same agent via TaskStartedMessage re-adds it
+        runner._track_background_task_message(
+            TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id="abdd9d4084ba69beb",
+                description="Resumed",
+                uuid="u3",
+                session_id="s1",
+                tool_use_id="call_resume",
+            )
+        )
+        assert "abdd9d4084ba69beb" in runner.active_background_task_ids()
+
+    @pytest.mark.asyncio
+    async def test_background_tasks_cleared_on_cancel_and_stop(self):
+        class _DummyClient:
+            async def interrupt(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        runner = ClaudeRunner("/tmp")
+        runner._mark_bg_task_started("a1", "t1")
+        runner._client = _DummyClient()
+        runner._connected = True
+        assert runner.has_active_background_tasks()
+
+        await runner.cancel()
+        assert not runner.has_active_background_tasks()
+
+        runner._mark_bg_task_started("a2", "t2")
+        runner._client = _DummyClient()
+        runner._connected = True
+        await runner.stop()
+        assert not runner.has_active_background_tasks()
+
+
+

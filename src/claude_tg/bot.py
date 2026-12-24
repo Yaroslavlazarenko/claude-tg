@@ -307,6 +307,7 @@ _MAX_CLOSED_TASKS = 50
 _HEADLESS_TASK_ID_BASE = 900_000_001
 _RESTART_RESUME_MAX_AGE_SECONDS = 15 * 60
 _RESTART_RESUME_MAX_ATTEMPTS = 2
+_DEFERRED_DONE_GRACE_SECONDS = 15.0
 _RESTART_RESUME_DELAY_SECONDS = 1.5
 
 
@@ -409,8 +410,18 @@ class _ChatSession:
         # Restart resume loop-protection counter
         self.resume_attempts: int = 0
 
+        # Deferred task completion (waiting for background subagents / follow-up turns)
+        self.deferred_task_done: bool = False
+        self.deferred_done_since: float = 0.0
+        self.last_result_bg_tasks: int = 0
+
         # Asking queue (for ask_user_with_buttons "Other" text input)
         self.waiting_text_for_askq: str | None = None
+
+    def reset_deferred_done(self) -> None:
+        self.deferred_task_done = False
+        self.deferred_done_since = 0.0
+        self.last_result_bg_tasks = 0
 
     @property
     def is_task(self) -> bool:
@@ -424,7 +435,7 @@ class _ChatSession:
     def to_status_dict(self, include_events: bool = False, bot_username: str = "") -> dict:
         if self.status == "needs_input":
             effective_status = "needs_input"
-        elif self.runner.is_processing:
+        elif self.runner.is_processing or self.runner.has_active_background_tasks():
             effective_status = "working"
         else:
             effective_status = self.status
@@ -1115,6 +1126,7 @@ class ClaudeTelegramBot:
             self.media.cleanup(keep=self._all_buffered_media(keep=keep))
             chat.session_cost = 0.0
             chat.pending_injections = 0
+            chat.reset_deferred_done()
 
     def _touch_activity(self, chat: _ChatSession | None = None):
         chat = chat or self._primary_chat
@@ -1195,6 +1207,7 @@ class ClaudeTelegramBot:
         self.media.cleanup(keep=self._all_buffered_media())
         chat.session_cost = 0.0
         chat.pending_injections = 0
+        chat.reset_deferred_done()
         await update.message.reply_text("🆕 Session cleared.")
 
     async def cmd_compact(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1223,6 +1236,7 @@ class ClaudeTelegramBot:
             await update.message.reply_text("Nothing running.")
             return
         await chat.runner.cancel()
+        chat.reset_deferred_done()
         if chat.stream:
             await chat.stream.finalize(cancelled=True)
             chat.stream = None
@@ -1258,11 +1272,13 @@ class ClaudeTelegramBot:
         # Stop process so next run() starts with the new model
         if chat.runner.is_processing:
             await chat.runner.cancel()
+            chat.reset_deferred_done()
             if chat.stream:
                 await chat.stream.finalize(cancelled=True)
                 chat.stream = None
         elif chat.runner.process_alive:
             await chat.runner.stop()
+            chat.reset_deferred_done()
         await update.message.reply_text(f"Model set to: {chat.runner.model}")
 
     async def cmd_tools(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1324,11 +1340,13 @@ class ClaudeTelegramBot:
         # Stop process so next run() starts with the new effort
         if chat.runner.is_processing:
             await chat.runner.cancel()
+            chat.reset_deferred_done()
             if chat.stream:
                 await chat.stream.finalize(cancelled=True)
                 chat.stream = None
         elif chat.runner.process_alive:
             await chat.runner.stop()
+            chat.reset_deferred_done()
         await update.message.reply_text(reply)
 
     async def cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1339,6 +1357,7 @@ class ClaudeTelegramBot:
             bot=getattr(context, "bot", None), edit_messages=True
         )
         for c in list(self._all_sessions()):
+            c.reset_deferred_done()
             if c.runner.is_processing:
                 await c.runner.cancel()
                 c.stream = None
@@ -1441,6 +1460,7 @@ class ClaudeTelegramBot:
                 await query.edit_message_text("Nothing running.")
                 return
             await chat.runner.cancel()
+            chat.reset_deferred_done()
             if chat.stream:
                 await chat.stream.finalize(cancelled=True)
                 chat.stream = None
@@ -2023,6 +2043,7 @@ class ClaudeTelegramBot:
                         full_reply = event.text
                     chat.session_cost += event.cost_usd
                     chat.last_reply = full_reply
+                    chat.last_result_bg_tasks = int(getattr(event, "active_bg_tasks", 0) or 0)
                     chat.current_activity = ""
                     chat.record_event("DONE", f"{event.duration_ms // 1000}s, {event.num_turns} turns: {full_reply[:120]}")
                     duration = event.duration_ms // 1000
@@ -2174,20 +2195,130 @@ class ClaudeTelegramBot:
             if not self._shutting_down:
                 chat.resume_attempts = 0
                 self._remove_restart_resume_entry(chat)
-            if chat.status not in ("closed", "needs_input"):
-                chat.status = "done" if (chat.is_task and got_result) else "idle"
-            chat.current_activity = ""
-            self._write_turn_state(force=True, chat=chat)
-            if chat.is_task:
-                await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
-                self._save_tasks_state()
-                if got_result and chat.last_reply.strip() and chat.status == "done":
-                    await self._notify_main_chat_task_done(context, chat)
+            await self._finalize_task_status_after_turn(
+                context, chat, got_result=got_result, from_orphan=False
+            )
             # Process messages that arrived but weren't injected
             if not self._shutting_down and (chat.buffer or chat.buffer_photos or chat.buffer_docs):
                 ctx = chat.pending_context or context
                 chat.pending_context = None
                 await self._schedule_debounce(ctx, chat)
+
+    def _task_done_defer_reason(
+        self, chat: _ChatSession, *, ignore_result_snapshot: bool = False
+    ) -> str | None:
+        """Return why a task should not transition to done yet, or None if ready."""
+        if (not ignore_result_snapshot and chat.last_result_bg_tasks > 0) or chat.runner.has_active_background_tasks():
+            return "active_background_tasks"
+        if chat.pending_injections > 0:
+            return "pending_injections"
+        if chat.runner.has_pending_events():
+            return "pending_events"
+        if chat.buffer or chat.buffer_photos or chat.buffer_docs:
+            return "buffered_messages"
+        return None
+
+    async def _finalize_task_status_after_turn(
+        self,
+        context,
+        chat: _ChatSession,
+        *,
+        got_result: bool,
+        from_orphan: bool,
+    ) -> None:
+        prev_status = chat.status
+        bot = getattr(context, "bot", None) or (self._app.bot if self._app else None)
+        if not chat.is_task:
+            if chat.status not in ("closed", "needs_input"):
+                chat.status = "idle"
+            chat.reset_deferred_done()
+            chat.current_activity = ""
+            self._write_turn_state(force=True, chat=chat)
+            return
+
+        defer_reason = self._task_done_defer_reason(chat) if got_result else None
+        should_notify_done = False
+
+        if chat.status in ("closed", "needs_input"):
+            chat.reset_deferred_done()
+        elif got_result and defer_reason is not None:
+            chat.status = "working"
+            chat.deferred_task_done = True
+            chat.deferred_done_since = time.monotonic()
+            logger.info(
+                "Deferring task done (chat=%s, thread=%s, reason=%s, bg_tasks=%d, result_bg=%d)",
+                chat.chat_id,
+                chat.thread_id,
+                defer_reason,
+                len(chat.runner.active_background_task_ids()),
+                chat.last_result_bg_tasks,
+            )
+            chat.record_event("DEFER_DONE", defer_reason)
+        elif got_result:
+            if from_orphan and not chat.deferred_task_done and prev_status != "working":
+                chat.reset_deferred_done()
+            else:
+                chat.status = "done"
+                chat.reset_deferred_done()
+                should_notify_done = bool(
+                    chat.last_reply.strip()
+                    and (not from_orphan or prev_status != "done")
+                )
+        else:
+            if not self._shutting_down:
+                chat.reset_deferred_done()
+                chat.status = "idle"
+
+        chat.current_activity = ""
+        self._write_turn_state(force=True, chat=chat)
+        await self._sync_topic_title(chat, bot=bot)
+        self._save_tasks_state()
+        if should_notify_done:
+            await self._notify_main_chat_task_done(context, chat)
+
+    async def _maybe_finalize_deferred_task_done(self, chat: _ChatSession) -> None:
+        """Complete a deferred task if all background work settled with no orphan turn."""
+        if not chat.is_task or not chat.deferred_task_done:
+            return
+        if chat.status in ("closed", "needs_input", "done"):
+            chat.reset_deferred_done()
+            return
+        if self._task_done_defer_reason(chat, ignore_result_snapshot=True) is not None:
+            return
+        ref_time = max(
+            float(getattr(chat.runner, "bg_tasks_last_cleared_at", 0.0) or 0.0),
+            chat.deferred_done_since,
+        )
+        if ref_time > 0.0 and (time.monotonic() - ref_time) < _DEFERRED_DONE_GRACE_SECONDS:
+            return
+        bot = self._app.bot if self._app else None
+        ctx = type("_Ctx", (), {"bot": bot})()
+        chat.reset_deferred_done()
+        chat.status = "done"
+        chat.current_activity = ""
+        self._write_turn_state(force=True, chat=chat)
+        await self._sync_topic_title(chat, bot=bot)
+        self._save_tasks_state()
+        if chat.last_reply.strip():
+            await self._notify_main_chat_task_done(ctx, chat)
+
+    async def _maybe_clear_dead_deferred_task(self, chat: _ChatSession) -> None:
+        """Clear stale deferred/background state if a task process died before completing."""
+        if not chat.is_task:
+            return
+        has_bg = chat.runner.has_active_background_tasks()
+        if not chat.deferred_task_done and not has_bg and not chat.last_result_bg_tasks:
+            return
+        chat.runner.clear_background_tasks()
+        chat.reset_deferred_done()
+        if chat.status not in ("closed", "needs_input", "done"):
+            chat.status = "idle"
+            chat.current_activity = ""
+            chat.record_event("BG_CLEARED", "process exited")
+            bot = self._app.bot if self._app else None
+            self._write_turn_state(force=True, chat=chat)
+            await self._sync_topic_title(chat, bot=bot)
+            self._save_tasks_state()
 
     async def _drain_injected_turns(
         self, context, chat: _ChatSession, got_result: bool
@@ -2229,9 +2360,15 @@ class ClaudeTelegramBot:
             try:
                 await asyncio.sleep(2)
                 for chat in self._all_sessions():
-                    if chat.runner.is_processing or not chat.runner.process_alive:
+                    if chat.runner.is_processing:
+                        continue
+                    if not chat.runner.process_alive:
+                        if chat.is_task:
+                            await self._maybe_clear_dead_deferred_task(chat)
                         continue
                     if not chat.runner.has_pending_events():
+                        if chat.is_task:
+                            await self._maybe_finalize_deferred_task_done(chat)
                         continue
                     chat.runner.is_processing = True
                     chat.turn_started = time.time()
@@ -2257,16 +2394,18 @@ class ClaudeTelegramBot:
                         if not got_result:
                             await stream.finalize()
                         # Drain any user messages injected while the orphan turn ran
-                        await self._drain_injected_turns(ctx, chat, got_result)
+                        got_result = await self._drain_injected_turns(ctx, chat, got_result)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         logger.exception("Orphan turn watcher error (chat=%s)", chat.chat_id)
                     finally:
                         chat.runner.is_processing = False
-                        self._write_turn_state(force=True, chat=chat)
                         chat.stream = None
-                        if chat.buffer or chat.buffer_photos or chat.buffer_docs:
+                        await self._finalize_task_status_after_turn(
+                            ctx, chat, got_result=got_result, from_orphan=True
+                        )
+                        if not self._shutting_down and (chat.buffer or chat.buffer_photos or chat.buffer_docs):
                             next_ctx = chat.pending_context or ctx
                             chat.pending_context = None
                             await self._schedule_debounce(next_ctx, chat)
@@ -2282,6 +2421,7 @@ class ClaudeTelegramBot:
         for chat in self._all_sessions():
             if (
                 chat.runner.is_processing
+                or chat.runner.has_active_background_tasks()
                 or chat.buffer
                 or chat.buffer_photos
                 or chat.buffer_docs
@@ -2677,6 +2817,8 @@ class ClaudeTelegramBot:
         prev = task.status
         task.status = norm
         task.status_note = (summary or "").strip()[:300]
+        if norm in ("needs_input", "closed", "done"):
+            task.reset_deferred_done()
         task.record_event("STATUS", f"{norm}: {task.status_note[:160]}" if task.status_note else norm)
         self._save_tasks_state()
         await self._sync_topic_title(task, bot=bot)
@@ -2869,6 +3011,7 @@ class ClaudeTelegramBot:
             await task.runner.stop()
 
         task.status = "closed"
+        task.reset_deferred_done()
         task.current_activity = ""
         task.resume_attempts = 0
         task.turn_started = 0.0
