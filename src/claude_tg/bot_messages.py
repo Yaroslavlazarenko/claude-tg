@@ -54,7 +54,7 @@ def _attachment_label(message) -> str:
     def get(name: str):
         return getattr(message, name, None)
 
-    if any(get(kind) for kind in ("text", "photo", "document", "voice")) or _extract_rich_text(message) is not None:
+    if any(get(kind) for kind in ("text", "photo", "document", "voice", "video", "video_note", "animation")) or _extract_rich_text(message) is not None:
         return ""
     if audio := get("audio"):
         hint = " — ".join(p for p in (getattr(audio, "performer", None), getattr(audio, "title", None)) if p)
@@ -69,6 +69,35 @@ def _attachment_label(message) -> str:
     else:
         kind = next((label for name, label in _ATTACHMENT_KINDS.items() if get(name)), "unknown")
     return f"[{kind}]"
+
+
+def _format_media_failure(kind: str, attachment, error: Exception) -> str:
+    """Build a descriptive fallback note when a video/video_note/animation cannot be downloaded."""
+    details: list[str] = []
+    if file_name := getattr(attachment, "file_name", None):
+        details.append(file_name)
+    file_size = getattr(attachment, "file_size", None)
+    if isinstance(file_size, int) and file_size > 0:
+        if file_size >= 1024 * 1024:
+            details.append(f"{file_size / (1024 * 1024):.1f} MB")
+        else:
+            details.append(f"{file_size / 1024:.0f} KB")
+    duration = getattr(attachment, "duration", None)
+    if isinstance(duration, int) and duration > 0:
+        details.append(f"{duration}s")
+    width = getattr(attachment, "width", None)
+    height = getattr(attachment, "height", None)
+    length = getattr(attachment, "length", None)
+    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+        details.append(f"{width}x{height}")
+    elif isinstance(length, int) and length > 0:
+        details.append(f"{length}x{length}")
+    meta = ", ".join(details)
+    reason = str(error).strip() or type(error).__name__
+    label = f"{kind} could not be downloaded"
+    if meta:
+        return f"[{label}: {meta} — {reason}]"
+    return f"[{label} — {reason}]"
 
 
 def _has_waiting(chat: _ChatSession) -> bool:
@@ -106,6 +135,12 @@ class MessagesMixin:
             label = "(photo without caption)"
         elif fwd and not text and message.document:
             label = "(file without caption)"
+        elif fwd and not text and message.video:
+            label = "(video without caption)"
+        elif fwd and not text and message.video_note:
+            label = "(video note without caption)"
+        elif fwd and not text and message.animation:
+            label = "(animation without caption)"
         head = " ".join(part for part in (fwd, label) if part)
         body = f"{head}:\n{text}" if head and text else head or text
         reply_ctx = self._reply_context(message, context)
@@ -128,12 +163,14 @@ class MessagesMixin:
 
     async def _accept(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession,
-        *, path: str | None = None, transcript: str | None = None,
+        *, path: str | None = None, transcript: str | None = None, note: str | None = None,
     ):
         """Buffer a new message for Claude: its own text, or the transcript of a voice message."""
         message = update.message
         text = _message_text(message) if transcript is None else transcript
         entry = self._compose(message, context, text)
+        if note:
+            entry = f"{note}\n{entry}" if entry else note
         logger.info(
             "message (chat=%s): text_len=%d, entry_len=%d, file=%s", chat.chat_id, len(text), len(entry), bool(path)
         )
@@ -234,9 +271,40 @@ class MessagesMixin:
         if text:
             await self._accept(update, context, chat, transcript=text)
 
+    async def _receive_video_media(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, save, attachment, kind: str
+    ):
+        """Download a video, video_note, or animation; on failure/oversize, still pass metadata to Claude."""
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+        try:
+            path = await save(attachment, context.bot, owner=self._media_owner(chat))
+        except Exception as e:
+            logger.warning("Could not download %s: %s", kind, e)
+            note = _format_media_failure(kind, attachment, e)
+            await self._accept(update, context, chat, note=note)
+            return
+        if (meta := self.media.get_meta(path)):
+            self.conversation_log.log_upload(meta, chat_id=chat.chat_id)
+        chat.buffer_docs.append(path)
+        await self._accept(update, context, chat, path=path)
+
+    async def handle_video(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        video = update.message.video
+        await self._receive_video_media(update, context, self.media.save_video, video, "video")
+
+    async def handle_video_note(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        video_note = update.message.video_note
+        await self._receive_video_media(update, context, self.media.save_video_note, video_note, "video_note")
+
+    async def handle_animation(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        animation = update.message.animation
+        await self._receive_video_media(update, context, self.media.save_animation, animation, "animation")
+
     async def handle_other(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Catch-all for message types no specific handler covers (video, animation,
-        sticker, poll, etc.)."""
+        """Catch-all for message types no specific handler covers (sticker, poll,
+        location, contact, story, etc.)."""
         chat = self._chat_for_update(update)
         if not chat or update.message is None:
             return

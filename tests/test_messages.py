@@ -251,7 +251,15 @@ FORWARDED = {"forward_origin": {"type": "hidden_user", "date": 1, "sender_user_n
     ({"document": file_fields("a"), "caption": "c", **FORWARDED}, ["📨 Forwarded from Ann:\nc"]),
     ({"audio": {**file_fields("a"), "duration": 1, "title": "T"}, "caption": "c", **FORWARDED},
      ["📨 Forwarded from Ann [audio track] T:\nc"]),
-    ({"video": {**file_fields("a"), "width": 1, "height": 1, "duration": 1}, "caption": "c"}, ["[video]:\nc"]),
+    ({"video": {**file_fields("a.mp4"), "width": 1, "height": 1, "duration": 1}, "caption": "c"}, ["c"]),
+    ({"video": {**file_fields("a.mp4"), "width": 1, "height": 1, "duration": 1}, **FORWARDED},
+     ["📨 Forwarded from Ann (video without caption)"]),
+    ({"video_note": {"file_id": "vn", "file_unique_id": "uvn", "duration": 3, "length": 240}}, []),
+    ({"video_note": {"file_id": "vn", "file_unique_id": "uvn", "duration": 3, "length": 240}, **FORWARDED},
+     ["📨 Forwarded from Ann (video note without caption)"]),
+    ({"animation": {**file_fields("fun.mp4"), "width": 320, "height": 240, "duration": 2}, "caption": "lol"}, ["lol"]),
+    ({"animation": {**file_fields("fun.mp4"), "width": 320, "height": 240, "duration": 2}, **FORWARDED},
+     ["📨 Forwarded from Ann (animation without caption)"]),
     ({"location": {"latitude": 1.5, "longitude": 2, "live_period": 60}}, ["[location 1.500000,2.000000 (live)]"]),
 ])
 async def test_attachments_are_described(tmp_path, fields, expected):
@@ -262,6 +270,83 @@ async def test_attachments_are_described(tmp_path, fields, expected):
     handler = getattr(bot, f"handle_{kind}", bot.handle_other)
     await handler(photo(**{k: v for k, v in fields.items() if k != "photo"}) if kind == "photo" else update(**fields), ctx)
     assert bot._get_chat(1).buffer == expected
+
+
+class TestVideoMedia:
+    def _setup(self, tmp_path, *, error=None):
+        bot, ctx = make_bot(tmp_path)
+        ctx.bot.get_file = Downloads(error=error).get_file
+        bot._schedule_debounce = AsyncMock()
+        return bot, ctx, bot._get_chat(1)
+
+    async def test_video_download_buffers_file_and_logs_upload(self, tmp_path):
+        bot, ctx, chat = self._setup(tmp_path)
+        msg = update(
+            video={**file_fields("clip.mp4"), "width": 1280, "height": 720, "duration": 12, "file_size": 1024},
+            caption="check this",
+        )
+        await bot.handle_video(msg, ctx)
+        assert len(chat.buffer_docs) == 1
+        assert os.path.basename(chat.buffer_docs[0]) == "clip.mp4"
+        assert chat.buffer == ["check this"]
+        entries = bot.conversation_log.get_recent()
+        assert entries and entries[-1]["files"][0]["kind"] == "video"
+
+    async def test_oversized_video_sends_metadata_fallback(self, tmp_path):
+        bot, ctx, chat = self._setup(tmp_path)
+        huge_size = 25 * 1024 * 1024
+        msg = update(
+            video={**file_fields("movie.mp4"), "width": 1920, "height": 1080, "duration": 120, "file_size": huge_size},
+            caption="watch",
+            **FORWARDED,
+        )
+        await bot.handle_video(msg, ctx)
+        assert chat.buffer_docs == []
+        assert len(chat.buffer) == 1
+        text = chat.buffer[0]
+        assert "video could not be downloaded" in text
+        assert "movie.mp4" in text and "25.0 MB" in text and "120s" in text and "1920x1080" in text
+        assert "File is too big" in text
+        assert "Forwarded from Ann" in text and "watch" in text
+
+    async def test_failed_video_note_and_animation_send_metadata_fallback(self, tmp_path):
+        bot, ctx, chat = self._setup(tmp_path, error=BadRequest("File is too big"))
+        await bot.handle_video_note(
+            update(video_note={"file_id": "vn", "file_unique_id": "uvn", "duration": 7, "length": 384, "file_size": 4096}),
+            ctx,
+        )
+        await bot.handle_animation(
+            update(
+                animation={**file_fields("loop.mp4"), "width": 480, "height": 360, "duration": 4, "file_size": 2048},
+                caption="gif",
+            ),
+            ctx,
+        )
+        assert chat.buffer_docs == []
+        assert "video_note could not be downloaded: 4 KB, 7s, 384x384" in chat.buffer[0]
+        assert "animation could not be downloaded: loop.mp4, 2 KB, 4s, 480x360" in chat.buffer[1]
+        assert "gif" in chat.buffer[1]
+
+    def test_build_app_routes_video_video_note_animation_before_document(self, tmp_path):
+        bot, _ = make_bot(tmp_path)
+        app = bot.build_app()
+        tg = SimpleNamespace(username="b", defaults=None)
+        cases = [
+            (update(video={**file_fields("v.mp4"), "width": 1, "height": 1, "duration": 1}, bot=tg), bot.handle_video),
+            (update(video_note={"file_id": "vn", "file_unique_id": "uvn", "duration": 1, "length": 1}, bot=tg), bot.handle_video_note),
+            (
+                update(
+                    animation={**file_fields("a.mp4"), "width": 1, "height": 1, "duration": 1},
+                    document=file_fields("a.mp4"),
+                    bot=tg,
+                ),
+                bot.handle_animation,
+            ),
+            (update(location={"latitude": 1.0, "longitude": 2.0}, bot=tg), bot.handle_other),
+        ]
+        for upd, expected_cb in cases:
+            first = next(h for h in app.handlers[0] if h.check_update(upd))
+            assert first.callback == expected_cb
 
 
 # --- Edits ---

@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import logging
+import mimetypes
 import os
 import shutil
 import tempfile
@@ -14,9 +15,32 @@ from telegram import PhotoSize, Document, Voice
 logger = logging.getLogger(__name__)
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+_VIDEO_MIME_EXTS = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "video/3gpp": ".3gp",
+    "video/mpeg": ".mpeg",
+    "image/gif": ".gif",
+}
+TELEGRAM_MAX_FILE_SIZE = 20 * 1024 * 1024  # standard Bot API getFile limit (20 MB)
 _FOLDER_PREFIX = "upload-"  # every upload gets a folder of its own, see new_path()
 _MAX_NAME_BYTES = 200  # file systems allow 255
 _TRANSCRIBE_TIMEOUT = 60.0
+
+
+def _media_extension(media, file_path: str | None, default_ext: str = ".mp4") -> str:
+    """Resolve a sensible file extension from Telegram file_path or mime_type."""
+    if file_path:
+        if suffix := Path(file_path).suffix:
+            return suffix
+    if mime_type := getattr(media, "mime_type", None):
+        mime = mime_type.split(";", 1)[0].strip().lower()
+        if ext := _VIDEO_MIME_EXTS.get(mime) or mimetypes.guess_extension(mime):
+            return ext
+    return default_ext
 
 
 def _safe_name(name: str | None, fallback: str) -> str:
@@ -56,6 +80,8 @@ class MediaHandler:
             try:
                 return await bot.get_file(file_id)
             except Exception as e:
+                if "file is too big" in str(e).lower():
+                    raise
                 if attempt < attempts - 1:
                     logger.warning(f"get_file attempt {attempt+1} failed: {e}, retrying...")
                     await asyncio.sleep(1)
@@ -125,6 +151,36 @@ class MediaHandler:
         file = await self._get_file(voice.file_id, bot)
         name = f"voice_{voice.file_unique_id}.ogg"
         return await self._save(file, name, file_id=voice.file_id, kind="voice", owner=owner)
+
+    async def _save_media(self, media, bot, *, kind: str, owner: Hashable = None, default_ext: str = ".mp4") -> str:
+        """Download a video, video_note, or animation and return local path."""
+        file_size = getattr(media, "file_size", None)
+        if isinstance(file_size, int) and file_size > TELEGRAM_MAX_FILE_SIZE:
+            raise ValueError(
+                f"File is too big ({file_size / (1024 * 1024):.1f} MB; "
+                f"Telegram Bot API limit is {TELEGRAM_MAX_FILE_SIZE // (1024 * 1024)} MB)"
+            )
+        file = await self._get_file(media.file_id, bot)
+        ext = _media_extension(media, file.file_path, default_ext)
+        fallback = f"{kind}_{media.file_unique_id}{ext}"
+        file_name = getattr(media, "file_name", None)
+        if file_name and not os.path.splitext(file_name)[1]:
+            file_name = f"{file_name}{ext}"
+        return await self._save(
+            file, file_name, file_id=media.file_id, kind=kind, owner=owner, fallback=fallback,
+        )
+
+    async def save_video(self, video, bot, owner: Hashable = None) -> str:
+        """Download a video message and return local path."""
+        return await self._save_media(video, bot, kind="video", owner=owner)
+
+    async def save_video_note(self, video_note, bot, owner: Hashable = None) -> str:
+        """Download a video note (round video) and return local path."""
+        return await self._save_media(video_note, bot, kind="video_note", owner=owner)
+
+    async def save_animation(self, animation, bot, owner: Hashable = None) -> str:
+        """Download an animation (GIF/MP4) and return local path."""
+        return await self._save_media(animation, bot, kind="animation", owner=owner)
 
     async def redownload(self, file_id: str, filename: str, bot, owner: Hashable = None) -> str:
         """Re-download a file by its Telegram file_id (for recovering wiped uploads)."""

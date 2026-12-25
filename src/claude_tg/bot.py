@@ -602,6 +602,10 @@ class ClaudeTelegramBot(
 
         # Messages (order matters: specific types before catch-all text)
         on_message(filters.PHOTO, self.handle_photo)
+        # Register ANIMATION before Document.ALL: Telegram populates message.document for animations too.
+        on_message(filters.ANIMATION, self.handle_animation)
+        on_message(filters.VIDEO, self.handle_video)
+        on_message(filters.VIDEO_NOTE, self.handle_video_note)
         on_message(filters.Document.ALL, self.handle_document)
         on_message(filters.AUDIO, self.handle_audio)
         on_message(filters.VOICE, self.handle_voice)
@@ -614,11 +618,10 @@ class ClaudeTelegramBot(
         # and the rest, while /goal, /code-review, /loop, /schedule and any other
         # Claude Code command reaches the session (Claude Code expands it itself).
         on_message(filters.COMMAND, self.handle_text)
-        # Catch-all for video / animation / sticker / poll / etc.
+        # Catch-all for sticker / poll / location / contact / etc.
         # Registered last so the specific handlers above win.
         other_types = (
-            filters.VIDEO | filters.ANIMATION | filters.Sticker.ALL
-            | filters.POLL | filters.VIDEO_NOTE
+            filters.Sticker.ALL | filters.POLL
             | filters.LOCATION | filters.CONTACT
         )
         on_message(other_types, self.handle_other)
