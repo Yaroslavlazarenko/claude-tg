@@ -198,6 +198,55 @@ async def test_message_reader_attaches_routed_model_to_result():
 
 
 @pytest.mark.asyncio
+async def test_build_options_starts_proxy_from_settings_json(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    work_dir = tmp_path / "work"
+    claude_dir = work_dir / ".claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example.test"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "empty-config"))
+
+    runner = ClaudeRunner(str(work_dir))
+    try:
+        opts = await runner._build_options()
+        assert runner._header_proxy is not None
+        assert runner._header_proxy.upstream_url == "https://gateway.example.test"
+        assert opts.env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+    finally:
+        await runner._stop_proxy()
+
+
+@pytest.mark.asyncio
+async def test_build_options_starts_proxy_from_claude_config_dir(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://user-gateway.example.test"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+
+    runner = ClaudeRunner(str(work_dir))
+    try:
+        opts = await runner._build_options()
+        assert runner._header_proxy is not None
+        assert runner._header_proxy.upstream_url == "https://user-gateway.example.test"
+        assert opts.env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+    finally:
+        await runner._stop_proxy()
+
+
+@pytest.mark.asyncio
 async def test_bot_stream_turn_includes_model_in_footer(tmp_path):
     cfg = Config()
     cfg.bot_token = "t"

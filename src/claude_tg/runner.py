@@ -477,6 +477,36 @@ def _parse_async_agent_launch(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _read_env_from_claude_settings(name: str, work_dir: str, env: dict[str, str]) -> str:
+    """Fall back to Claude settings.json `env` when a variable is not in process env.
+
+    Checks project settings (`settings.local.json`, `settings.json`) before user settings
+    (`$CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`), matching Claude Code.
+    """
+    candidates: list[Path] = []
+    if work_dir:
+        project_claude = Path(work_dir) / ".claude"
+        candidates.append(project_claude / "settings.local.json")
+        candidates.append(project_claude / "settings.json")
+    config_dir = (env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    candidates.append(
+        Path(config_dir) / "settings.json" if config_dir else Path.home() / ".claude" / "settings.json"
+    )
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        settings_env = data.get("env")
+        if isinstance(settings_env, dict):
+            value = settings_env.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
 class ClaudeRunner:
     """Manages a persistent Claude Code session via the official claude-agent-sdk.
 
@@ -792,7 +822,7 @@ class ClaudeRunner:
         upstream_base = (
             proc_env.get("ANTHROPIC_BASE_URL")
             or os.environ.get("ANTHROPIC_BASE_URL")
-            or ""
+            or _read_env_from_claude_settings("ANTHROPIC_BASE_URL", self.work_dir, proc_env)
         ).strip()
         if upstream_base.startswith(("http://", "https://")):
             await self._stop_proxy()
