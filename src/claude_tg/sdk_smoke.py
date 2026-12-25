@@ -20,6 +20,23 @@ from .update_guard import DEFAULT_PACKAGE, short_reason
 
 _TURN_TIMEOUT = 120.0
 _PROMPT = "This is an automatic test. Reply with the single word OK. Do not use any tools."
+_SAFE_ENV_PREFIXES = ("ANTHROPIC_",)
+_SAFE_ENV_KEYS = frozenset({
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "API_TIMEOUT_MS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+})
 
 # What the bot reads from SDK objects. The names it imports are checked by importing the bot.
 _USED_FIELDS = {
@@ -42,8 +59,35 @@ class CheckFailed(Exception):
     """A check found something wrong; the message is meant for the user."""
 
 
+def _load_user_settings() -> dict:
+    """Read Claude settings.json from the real config directory before isolation.
+
+    Returns an empty dict when the file is missing, unreadable, malformed, or not a JSON object.
+    """
+    config_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    path = Path(config_dir) / "settings.json" if config_dir else Path.home() / ".claude" / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_safe_env_key(name: str) -> bool:
+    return name.startswith(_SAFE_ENV_PREFIXES) or name in _SAFE_ENV_KEYS
+
+
 def _isolate(folder: Path) -> None:
     """Keep the user's sessions, settings and Telegram out of it. The gateway settings stay."""
+    settings = _load_user_settings()
+    settings_env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    for key, value in settings_env.items():
+        if isinstance(key, str) and isinstance(value, str) and _is_safe_env_key(key):
+            os.environ.setdefault(key, value)
+    model = settings.get("model")
+    if isinstance(model, str) and model.strip() and not os.environ.get("CLAUDE_TG_MODEL"):
+        os.environ["CLAUDE_TG_MODEL"] = model.strip()
+
     for name in list(os.environ):
         if name.startswith(("TELEGRAM_", "XDG_")):
             del os.environ[name]

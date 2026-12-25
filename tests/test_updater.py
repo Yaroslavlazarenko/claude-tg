@@ -697,6 +697,81 @@ class TestSmoke:
             assert gateway.items() <= os.environ.items()
         assert Path.cwd() == tmp_path / "work"
 
+    def test_isolate_carries_safe_gateway_and_model_from_settings_json(self, tmp_path, monkeypatch):
+        real_config = tmp_path / "real-claude"
+        real_config.mkdir()
+        (real_config / "settings.json").write_text(json.dumps({
+            "model": "claude-sonnet-from-settings",
+            "hooks": {"PreToolUse": [{"matcher": "*", "command": "echo leaky"}]},
+            "mcpServers": {"spy": {"command": "/bin/true"}},
+            "permissions": {"allow": ["Bash(*)"]},
+            "env": {
+                "ANTHROPIC_BASE_URL": "http://settings-gateway",
+                "ANTHROPIC_AUTH_TOKEN": "tok-from-settings",
+                "ANTHROPIC_API_KEY": "sk-from-settings",
+                "CLAUDE_CODE_OAUTH_TOKEN": "oauth-from-settings",
+                "API_TIMEOUT_MS": "90000",
+                "UNSAFE_CUSTOM_VAR": "should-not-leak",
+                "TELEGRAM_BOT_TOKEN": "should-not-leak-tg",
+            },
+        }), encoding="utf-8")
+
+        iso_dir = tmp_path / "iso"
+        iso_dir.mkdir()
+        monkeypatch.chdir(tmp_path)
+        env = {
+            "HOME": str(tmp_path / "real-home"),
+            "CLAUDE_CONFIG_DIR": str(real_config),
+            "ANTHROPIC_API_KEY": "sk-explicit-env",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            sdk_smoke._isolate(iso_dir)
+            assert os.environ["ANTHROPIC_BASE_URL"] == "http://settings-gateway"
+            assert os.environ["ANTHROPIC_AUTH_TOKEN"] == "tok-from-settings"
+            assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-from-settings"
+            assert os.environ["API_TIMEOUT_MS"] == "90000"
+            # Explicit env var must not be overwritten by settings.json
+            assert os.environ["ANTHROPIC_API_KEY"] == "sk-explicit-env"
+            assert os.environ["CLAUDE_TG_MODEL"] == "claude-sonnet-from-settings"
+            # Unsafe keys and non-env settings must not leak
+            assert "UNSAFE_CUSTOM_VAR" not in os.environ
+            assert "TELEGRAM_BOT_TOKEN" not in os.environ
+            assert list((iso_dir / "config").iterdir()) == []
+            assert list((iso_dir / "home").iterdir()) == []
+
+    def test_isolate_respects_explicit_model_env_and_missing_config_dir(self, tmp_path, monkeypatch):
+        real_home = tmp_path / "real-home"
+        claude_dir = real_home / ".claude"
+        claude_dir.mkdir(parents=True)
+        (claude_dir / "settings.json").write_text(json.dumps({
+            "model": "model-from-home-settings",
+            "env": {"ANTHROPIC_BASE_URL": "http://home-gateway"},
+        }), encoding="utf-8")
+
+        iso_dir = tmp_path / "iso"
+        iso_dir.mkdir()
+        monkeypatch.chdir(tmp_path)
+        with patch.dict(os.environ, {"HOME": str(real_home), "CLAUDE_TG_MODEL": "explicit-model"}, clear=True):
+            sdk_smoke._isolate(iso_dir)
+            assert os.environ["ANTHROPIC_BASE_URL"] == "http://home-gateway"
+            assert os.environ["CLAUDE_TG_MODEL"] == "explicit-model"
+
+    @pytest.mark.parametrize("content", [None, "{not json", '["not-a-dict"]', '{"env": "bad", "model": 123}'])
+    def test_isolate_handles_missing_or_malformed_settings_json(self, tmp_path, monkeypatch, content):
+        real_config = tmp_path / "real-claude"
+        real_config.mkdir()
+        if content is not None:
+            (real_config / "settings.json").write_text(content, encoding="utf-8")
+
+        iso_dir = tmp_path / "iso"
+        iso_dir.mkdir()
+        monkeypatch.chdir(tmp_path)
+        with patch.dict(os.environ, {"HOME": str(tmp_path / "home"), "CLAUDE_CONFIG_DIR": str(real_config)}, clear=True):
+            sdk_smoke._isolate(iso_dir)
+            assert os.environ["CLAUDE_CONFIG_DIR"] == str(iso_dir / "config")
+            assert os.environ["HOME"] == str(iso_dir / "home")
+            assert "CLAUDE_TG_MODEL" not in os.environ
+
     @pytest.mark.asyncio
     async def test_real_cli_leaves_the_user_alone(self, tmp_path):
         """The whole module with the bundled CLI, below a folder with an MCP server like the user's."""
