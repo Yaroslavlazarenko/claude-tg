@@ -217,6 +217,8 @@ async def test_build_options_starts_proxy_from_settings_json(tmp_path, monkeypat
         assert runner._header_proxy is not None
         assert runner._header_proxy.upstream_url == "https://gateway.example.test"
         assert opts.env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+        assert opts.settings is not None
+        assert json.loads(opts.settings)["env"]["ANTHROPIC_BASE_URL"] == opts.env["ANTHROPIC_BASE_URL"]
     finally:
         await runner._stop_proxy()
 
@@ -242,6 +244,8 @@ async def test_build_options_starts_proxy_from_claude_config_dir(tmp_path, monke
         assert runner._header_proxy is not None
         assert runner._header_proxy.upstream_url == "https://user-gateway.example.test"
         assert opts.env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+        assert opts.settings is not None
+        assert json.loads(opts.settings)["env"]["ANTHROPIC_BASE_URL"] == opts.env["ANTHROPIC_BASE_URL"]
     finally:
         await runner._stop_proxy()
 

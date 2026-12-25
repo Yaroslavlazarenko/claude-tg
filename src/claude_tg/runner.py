@@ -886,6 +886,14 @@ class ClaudeRunner:
         if duet_prompt:
             system_prompt["append"] = duet_prompt
 
+        settings_dict: dict[str, Any] = {}
+        if self.ultracode:
+            settings_dict["ultracode"] = True
+        if self._header_proxy is not None:
+            # Override settings.json `env.ANTHROPIC_BASE_URL` via --settings so Claude Code
+            # CLI does not clobber the loopback HeaderCaptureProxy URL on startup.
+            settings_dict["env"] = {"ANTHROPIC_BASE_URL": proc_env["ANTHROPIC_BASE_URL"]}
+
         return ClaudeAgentOptions(
             cwd=self.work_dir,
             # Keep the default Claude Code system prompt & user/project/local settings.
@@ -896,7 +904,7 @@ class ClaudeRunner:
             max_buffer_size=100 * 1024 * 1024,  # 100MB for large tool outputs / images
             model=self.model or None,
             effort=None if self.ultracode else (self.effort or None),
-            settings='{"ultracode": true}' if self.ultracode else None,
+            settings=json.dumps(settings_dict) if settings_dict else None,
             max_budget_usd=self.max_budget if self.max_budget else None,
             resume=self.session_id or None,
             fork_session=bool(self.fork_session and self.session_id),
