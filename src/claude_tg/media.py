@@ -178,6 +178,19 @@ class MediaHandler:
             with contextlib.suppress(OSError):  # not empty: Claude has put something of its own there
                 os.rmdir(folder)
 
+    def reassign_owner(
+        self,
+        old_owner: Hashable,
+        new_owner: Hashable,
+        *,
+        keep: list[str] | None = None,
+    ) -> None:
+        """Move tracked file ownership from old_owner to new_owner, except paths in keep."""
+        keep_set = set(keep or [])
+        for path in self._files:
+            if path not in keep_set and self._owners.get(path) == old_owner:
+                self._owners[path] = new_owner
+
     def cleanup(self, keep: list[str] | None = None, owner: Hashable = None):
         """Remove tracked files except those in `keep`; with `owner`, only that session's files.
 

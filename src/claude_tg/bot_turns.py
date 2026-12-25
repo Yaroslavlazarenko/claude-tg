@@ -35,6 +35,8 @@ class _Turn:
     open_tools: dict[str, str] = field(default_factory=dict)  # calls without a result yet: id -> name
     tool_count: int = 0
     last_event: float = field(default_factory=time.monotonic)
+    finished: bool = False
+    skip_auto_task: bool = False
 
     @property
     def reply(self) -> str:
@@ -60,7 +62,14 @@ def _footer(result: RunnerEvent, tool_count: int) -> str:
 class TurnsMixin:
     """Run Claude turns and stream them to Telegram."""
 
-    async def _stream_turn(self, events, stream, chat: _ChatSession | None = None) -> bool:
+    async def _stream_turn(
+        self,
+        events,
+        stream,
+        chat: _ChatSession | None = None,
+        *,
+        skip_auto_task: bool = False,
+    ) -> bool:
         """Stream events from a single turn to Telegram. Returns True if RESULT received."""
         chat = chat or self._get_chat(getattr(stream, "chat_id", None) or self.config.chat_id)
         is_headless = bool(getattr(stream, "is_headless", False)) or (chat.is_task and not chat.has_topic)
@@ -73,16 +82,21 @@ class TurnsMixin:
                 work_dir=chat.work_dir,
                 in_background=lambda tool_id: any(t.tool_use_id == tool_id for t in chat.runner.background_tasks()),
             )
-        turn = _Turn(chat, stream, subagents)
+        turn = _Turn(chat, stream, subagents, skip_auto_task=skip_auto_task)
         helpers = [
             asyncio.create_task(self._watch_for_hang(turn)),
             asyncio.create_task(self._show_models(turn)),
         ]
+        auto_task_seconds = float(getattr(getattr(self, "config", None), "auto_task_seconds", 0.0) or 0.0)
+        auto_task_helper = None
+        if not chat.is_task and not skip_auto_task and auto_task_seconds > 0:
+            auto_task_helper = asyncio.create_task(self._watch_for_auto_task(turn))
+            helpers.append(auto_task_helper)
         result = None
         try:
             async for event in events:
                 turn.last_event = time.monotonic()
-                self._mark_turn_event(chat=chat)
+                self._mark_turn_event(chat=turn.chat)
                 if event.type == EventType.RESULT:
                     result = event
                     break
@@ -90,36 +104,51 @@ class TurnsMixin:
                     await self._handle_event(turn, event)
                 except Exception:
                     # Trouble with the display must not end the turn
-                    logger.exception("Failed to show %s (chat=%s)", event.type.name, chat.chat_id)
+                    logger.exception("Failed to show %s (chat=%s)", event.type.name, turn.chat.chat_id)
         finally:
+            turn.finished = True
+            wait_demote = auto_task_helper is not None and turn.chat.demoted and not self._shutting_down
             for helper in helpers:
+                if helper is auto_task_helper and wait_demote:
+                    continue
                 helper.cancel()
-            await asyncio.gather(*helpers, return_exceptions=True)
-            if subagents is not None:
-                await subagents.finish_all()
+            await asyncio.gather(
+                *(h for h in helpers if not (h is auto_task_helper and wait_demote)),
+                return_exceptions=True,
+            )
+            if wait_demote and not auto_task_helper.done():
+                try:
+                    await asyncio.wait_for(auto_task_helper, timeout=5.0)
+                except Exception:
+                    auto_task_helper.cancel()
+                    await asyncio.gather(auto_task_helper, return_exceptions=True)
+            if turn.subagents is not None:
+                await turn.subagents.finish_all()
 
+        active_chat = turn.chat
+        active_stream = turn.stream
         late_text = ""
         if result is not None and not turn.reply.strip() and result.text and result.text.strip():
             late_text = result.text  # e.g. /cost: the answer is only in the result
             turn.blocks.append(late_text)
         # Before the last calls to Telegram, which can take long: a restart meanwhile must not lose the reply
-        reply = chat.last_reply = turn.reply
-        chat.current_activity = ""
-        chat.turn_replies.append(reply)
-        self.conversation_log.log_assistant(reply, chat_id=chat.chat_id)
+        reply = active_chat.last_reply = turn.reply
+        active_chat.current_activity = ""
+        active_chat.turn_replies.append(reply)
+        self.conversation_log.log_assistant(reply, chat_id=active_chat.chat_id)
         if result is None:  # EOF without RESULT — process died
-            chat.record_event("EOF", reply[:120])
+            active_chat.record_event("EOF", reply[:120])
             return False
-        chat.session_cost += result.cost_usd
-        chat.last_result_bg_tasks = result.active_bg_tasks
-        chat.record_event("DONE", f"{result.duration_ms // 1000}s, {result.num_turns} turns: {reply[:120]}")
+        active_chat.session_cost += result.cost_usd
+        active_chat.last_result_bg_tasks = result.active_bg_tasks
+        active_chat.record_event("DONE", f"{result.duration_ms // 1000}s, {result.num_turns} turns: {reply[:120]}")
         try:
             if late_text:
-                await stream.push_text(late_text)
-            show_tools = self.get_tool_mode(chat.chat_id) != "off"
-            await stream.finalize(footer=_footer(result, turn.tool_count if show_tools else 0))
+                await active_stream.push_text(late_text)
+            show_tools = self.get_tool_mode(active_chat.chat_id) != "off"
+            await active_stream.finalize(footer=_footer(result, turn.tool_count if show_tools else 0))
         except Exception:
-            logger.exception("Failed to finish the message (chat=%s)", chat.chat_id)
+            logger.exception("Failed to finish the message (chat=%s)", active_chat.chat_id)
         return True
 
     async def _handle_event(self, turn: _Turn, event: RunnerEvent) -> None:
@@ -199,12 +228,49 @@ class TurnsMixin:
             except Exception:
                 logger.exception("Failed to show the model (chat=%s)", turn.chat.chat_id)
 
+    @staticmethod
+    def _is_waiting_for_user_input(turn: _Turn) -> bool:
+        """True while the turn is blocked on ask_user_with_buttons button or 'Other' text input."""
+        if getattr(turn.chat, "waiting_text_for_askq", None):
+            return True
+        return any("ask_user_with_buttons" in name for name in turn.open_tools.values())
+
+    async def _watch_for_auto_task(self, turn: _Turn) -> None:
+        """Demote a long-running General turn into a background Task and spawn a fresh General copy."""
+        threshold = float(getattr(getattr(self, "config", None), "auto_task_seconds", 0.0) or 0.0)
+        if threshold <= 0 or turn.chat.is_task or turn.skip_auto_task:
+            return
+        check_interval = min(1.0, max(0.02, threshold / 4.0))
+        active_elapsed = 0.0
+        last_tick = time.monotonic()
+        while not turn.finished and not turn.chat.is_task and not self._shutting_down:
+            await asyncio.sleep(check_interval)
+            now = time.monotonic()
+            dt = max(0.0, now - last_tick)
+            last_tick = now
+            if turn.finished or turn.chat.is_task or self._shutting_down:
+                return
+            if self._is_waiting_for_user_input(turn):
+                continue
+            active_elapsed += dt
+            if active_elapsed < threshold:
+                continue
+            try:
+                demoted = await self._demote_turn_to_task(turn, elapsed_seconds=active_elapsed)
+            except Exception:
+                logger.exception("Auto-taskify failed (chat=%s)", turn.chat.chat_id)
+                return
+            if demoted or turn.finished or turn.chat.is_task:
+                return
+            await asyncio.sleep(min(5.0, check_interval * 5))
+
     async def _watch_for_hang(self, turn: _Turn) -> None:
         """Tell the user, once per hang, that the model does not answer."""
-        chat, runner = turn.chat, turn.chat.runner
         alerted_at = 0.0  # last sign of life at the time of the last alert
         while True:
             await asyncio.sleep(_TURN_CHECK_INTERVAL)
+            chat = turn.chat
+            runner = chat.runner
             # Some of what Claude sends (its thinking, the work of subagents) is not in the events
             if runner.last_message_at > turn.last_event:
                 turn.last_event = runner.last_message_at
@@ -249,7 +315,14 @@ class TurnsMixin:
         except Exception as e:
             logger.warning("Failed to send error message to Telegram (chat=%s): %s", chat.chat_id, e)
 
-    async def _deliver_turn(self, events, stream, chat: _ChatSession) -> bool:
+    async def _deliver_turn(
+        self,
+        events,
+        stream,
+        chat: _ChatSession,
+        *,
+        skip_auto_task: bool = False,
+    ) -> bool:
         """Open the message of a turn and stream the turn into it."""
         chat.stream = stream
         self._upsert_restart_resume_entry(chat)
@@ -258,10 +331,11 @@ class TurnsMixin:
         except Exception as e:  # Telegram is down: Claude can work all the same
             logger.warning("Could not open a message (chat=%s): %s", chat.chat_id, e)
         self._upsert_restart_resume_entry(chat)
-        got_result = await self._stream_turn(events, stream, chat=chat)
+        got_result = await self._stream_turn(events, stream, chat=chat, skip_auto_task=skip_auto_task)
+        active_stream = chat.stream or stream
         if not got_result:
-            await stream.finalize()
-        if chat.stream is stream:
+            await active_stream.finalize()
+        if chat.stream is active_stream:
             chat.stream = None
         return got_result
 
@@ -299,7 +373,7 @@ class TurnsMixin:
             # Claude started a turn itself in the meantime: send the messages into that one
             await self._schedule_debounce(context, chat)
             return
-        text = "\n".join(chat.buffer)
+        raw_texts = list(chat.buffer)
         photos = list(chat.buffer_photos)
         docs = list(chat.buffer_docs)
         chat.buffer.clear()
@@ -309,6 +383,9 @@ class TurnsMixin:
         chat.turn_triggers.extend(triggers)
         chat.buffer_triggers.clear()
 
+        user_texts = [t for t in raw_texts if not getattr(t, "is_auto_task_handoff", False)]
+        has_handoff_trigger = len(user_texts) < len(raw_texts)
+        text = "\n".join(raw_texts)
         if not text and not photos and not docs:
             return
 
@@ -331,27 +408,56 @@ class TurnsMixin:
                 if bus_context:
                     text = bus_context + "\n\n" + text
 
-            chat.last_prompt = text
+            is_pure_handoff = has_handoff_trigger and not user_texts and not photos and not docs
+            user_visible_text = "\n".join(user_texts)
+            chat.last_prompt = user_visible_text if has_handoff_trigger else text
             chat.status = "working"
             chat.status_note = ""
             chat.current_activity = "thinking…"
-            chat.record_event("USER", text[:160])
+            chat.record_event("USER", (chat.last_prompt or text)[:160])
             self._notify_bg_status(chat)
             if chat.is_task:
                 await self._sync_topic_title(chat, bot=getattr(context, "bot", None))
 
-            prompt = self.media.build_prompt(text, photos, docs)
-            files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
-            if not (triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")):
-                self.conversation_log.log_user(text, files=files_meta or None, chat_id=chat.chat_id)
+            prompt_text = text
+            pending_handoff = getattr(chat, "pending_handoff", "")
+            if pending_handoff:
+                chat.pending_handoff = ""
+                if not has_handoff_trigger:
+                    prompt_text = f"{pending_handoff}\n\n{prompt_text}"
 
-            chat.stream = self._new_stream(
-                context,
-                chat_id=chat.chat_id,
-                thread_id=chat.thread_id,
-                headless=(chat.is_task and not chat.has_topic),
+            prompt = self.media.build_prompt(prompt_text, photos, docs)
+            files_meta = [m for p in photos + docs if (m := self.media.get_meta(p))]
+            is_task_event_only = bool(
+                triggers and not photos and not docs and text.lstrip().startswith("[TASK EVENT]")
             )
-            got_result = await self._deliver_turn(chat.runner.run(prompt), chat.stream, chat)
+            if not is_pure_handoff and not is_task_event_only:
+                self.conversation_log.log_user(chat.last_prompt, files=files_meta or None, chat_id=chat.chat_id)
+
+            if is_pure_handoff:
+                chat.stream = _LazyStream(
+                    lambda: self._new_stream(
+                        context,
+                        chat_id=chat.chat_id,
+                        thread_id=chat.thread_id,
+                    ),
+                    bot=getattr(context, "bot", None),
+                    chat_id=chat.chat_id,
+                    message_thread_id=chat.thread_id,
+                )
+            else:
+                chat.stream = self._new_stream(
+                    context,
+                    chat_id=chat.chat_id,
+                    thread_id=chat.thread_id,
+                    headless=(chat.is_task and not chat.has_topic),
+                )
+            got_result = await self._deliver_turn(
+                chat.runner.run(prompt),
+                chat.stream,
+                chat,
+                skip_auto_task=is_pure_handoff,
+            )
             # Stream any additional turns from mid-turn injections
             got_result = await self._drain_injected_turns(context, chat, started, got_result)
 

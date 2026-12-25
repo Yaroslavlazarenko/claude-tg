@@ -74,6 +74,14 @@ class Config:
         self.task_event_max_chars: int = (
             parsed_task_event_max if parsed_task_event_max > 0 else DEFAULT_TASK_EVENT_MAX_CHARS
         )
+        raw_auto_task = (
+            os.environ.get("CLAUDE_TG_AUTO_TASK_SECONDS")
+            or os.environ.get("CLAUDE_TG_GENERAL_TASK_TIMEOUT")
+            or ""
+        ).strip()
+        self.auto_task_seconds: float = float(raw_auto_task) if raw_auto_task else 90.0
+        if self.auto_task_seconds < 0:
+            self.auto_task_seconds = 0.0
 
     @cached_property
     def api_token(self) -> str:

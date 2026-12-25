@@ -234,6 +234,7 @@ The bot tells you about updates, skipped versions and rollbacks. The state is in
 | `CLAUDE_TG_CLAUDE_UPDATE_INTERVAL` | `3600` | Auto-update check interval for `claude-agent-sdk` (sec, `0` disables) |
 | `CLAUDE_TG_CLAUDE_UPDATE_NOTIFY` | `1` | Tell the chat about SDK updates, skipped versions and rollbacks (`1`/`0`) |
 | `CLAUDE_TG_TASK_EVENT_MAX_CHARS` | `24000` | Longest task report passed to the main chat; the full text is saved in `data/task_reports/` |
+| `CLAUDE_TG_AUTO_TASK_SECONDS` | `90` | Move a long-running General turn to a background Task and spawn a fresh General copy (`0` disables) |
 | `CLAUDE_TG_RICH` | `1` | Native Bot API 10.3 rich message rendering (`1`/`0`) |
 | `CLAUDE_TG_DRAFT` | `1` | Stream into a native draft in private chats, needs `CLAUDE_TG_RICH` (`1`/`0`) |
 | `GROQ_API_KEY` | — | Groq key for voice transcription |

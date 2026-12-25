@@ -199,6 +199,19 @@ class SubagentStreamer:
     async def finish_all(self):
         await self._finish(list(self._running))
 
+    async def stop_all(self):
+        """Immediately cancel all active subagent progress tasks (e.g. on turn demotion)."""
+        items = list(self._running.values())
+        self._running.clear()
+        tasks = []
+        for task, done in items:
+            done.set()
+            if not task.done():
+                task.cancel()
+            tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _finish(self, tool_use_ids: list[str]):
         """The Agent calls have returned: have the final state shown, now or when the subagent is done.
 

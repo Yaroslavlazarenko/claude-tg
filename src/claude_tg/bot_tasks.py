@@ -10,7 +10,7 @@ from telegram import Update
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
-from .bg_status import _task_activity_text, fit_message
+from .bg_status import _task_activity_text, fit_message, format_elapsed
 from .message_context import _extract_thread_id
 from .session import (
     _MAX_TASK_REPORTS,
@@ -21,13 +21,72 @@ from .session import (
     _format_topic_title,
     _topic_link,
 )
+from .subagent_stream import SubagentStreamer
 from .tg_send import with_retry
+from .turn_streams import _HeadlessStream
 
 logger = logging.getLogger(__name__)
+
+
+class _AutoTaskHandoff(str):
+    """Buffered handoff trigger sent to a fresh General copy after auto-demotion."""
+
+    is_auto_task_handoff = True
 
 # claude-tg-mcp, which calls create_task and message_task, gives up after 20 s and reports a failure
 # (Claude may then create the task again). One stuck request alone can take that long.
 _TOPIC_MESSAGE_TIMEOUT = 10.0
+
+
+def _derive_auto_task_title(prompt: str, max_len: int = 56) -> str:
+    """Derive a concise, readable Forum Topic title from a user prompt."""
+    text = (prompt or "").strip()
+    if not text:
+        return "Background task"
+
+    bus_header = "[Messages sent to TG since your last response]"
+    if text.startswith(bus_header) and "\n\n" in text:
+        _, after_bus = text.split("\n\n", 1)
+        if after_bus.strip():
+            text = after_bus.strip()
+
+    saw_media = False
+    in_bracket_block = False
+    meaningful = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if in_bracket_block:
+            if line.endswith("]"):
+                in_bracket_block = False
+            continue
+        if line.startswith("[User sent a photo:") or line.startswith("[User sent a file:"):
+            saw_media = True
+            continue
+        if line.startswith("[Replying to ") or line.startswith("[Quoted excerpt:"):
+            if not line.endswith("]"):
+                in_bracket_block = True
+            continue
+        if line.startswith("[AUTO-TASK HANDOFF]"):
+            continue
+        if line.startswith("[TASK EVENT]"):
+            return "Task event follow-up"
+        if line.startswith("📨 Forwarded from ") and line.endswith(":"):
+            continue
+        meaningful = line
+        break
+
+    if not meaningful:
+        return "Process uploaded file" if saw_media else "Background task"
+
+    clean = " ".join(meaningful.split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1].rstrip()
+    if " " in cut and cut.rfind(" ") >= max_len // 2:
+        cut = cut[: cut.rfind(" ")].rstrip()
+    return cut + "…"
 
 
 class TasksMixin:
@@ -122,17 +181,18 @@ class TasksMixin:
             msg = f"⏳ [{label}] Waiting for your answer: {snippet}{tail}" if snippet else f"⏳ [{label}] Waiting for your answer{tail}"
         else:
             msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] done{tail}"
+        target_cid = task.main_chat_id if getattr(task, "main_chat_id", None) is not None else task.chat_id
         try:
             await with_retry(
                 lambda: tg_bot.send_message(
-                    chat_id=task.chat_id,
+                    chat_id=target_cid,
                     text=msg,
                     disable_web_page_preview=True,
                     disable_notification=silent,
                 ),
                 what=f"{status} notification of task {task.thread_id}",
             )
-            self.conversation_log.log_direct(msg, chat_id=task.chat_id)
+            self.conversation_log.log_direct(msg, chat_id=target_cid)
         except Exception as e:
             logger.warning("Failed to notify main chat about task %s: %s", task.thread_id, e)
 
@@ -268,7 +328,8 @@ class TasksMixin:
         if not task.is_task:
             return False
 
-        main_chat = self._chats.get(task.chat_id)
+        target_main_cid = task.main_chat_id if getattr(task, "main_chat_id", None) is not None else task.chat_id
+        main_chat = self._chats.get(target_main_cid)
         tg_bot = bot or (self._app.bot if self._app else None)
         if main_chat is None or main_chat is task:
             await self._notify_main_chat_task_status(
@@ -289,7 +350,7 @@ class TasksMixin:
                 trigger_text,
                 source="task_event",
                 trigger_id=trigger_id,
-                chat_id=task.chat_id,
+                chat_id=target_main_cid,
             )
             main_chat.buffer.append(trigger_text)
             main_chat.buffer_triggers.append(trigger_id)
@@ -364,22 +425,21 @@ class TasksMixin:
             raise RuntimeError(f"Task {thread_id} is closed")
         return await self._set_task_status_internal(task, status, summary, notify_main=notify_main)
 
-    async def create_task(
+    async def _create_task_destination(
         self,
-        title: str,
-        prompt: str = "",
+        clean_title: str,
         *,
-        chat_id: int | None = None,
-        work_dir: str | None = None,
-        fork_from_main: bool = False,
-    ) -> dict:
-        if not self._app:
-            raise RuntimeError("Bot application not initialized")
-        requested_cid = int(chat_id) if chat_id else 0
-        if requested_cid > 0 or (not requested_cid and self.config.chat_id > 0):
-            await self._refresh_bot_topic_info(force=(self._has_topics_enabled is not True))
+        requested_cid: int = 0,
+        bot=None,
+    ) -> tuple[int, int, bool, str]:
+        """Resolve chat_id, create a Telegram forum topic when possible, or allocate a headless id.
 
-        clean_title = (title or "Task").strip()[:120]
+        Returns (target_cid, thread_id, has_topic, fallback_reason).
+        """
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if requested_cid > 0 or (not requested_cid and self.config.chat_id > 0):
+            await self._refresh_bot_topic_info(tg_bot, force=(self._has_topics_enabled is not True))
+
         fallback_reason = ""  # set: no topic, the task runs in the background
         target_cid = requested_cid if requested_cid else self._default_tasks_chat_id()
 
@@ -395,21 +455,50 @@ class TasksMixin:
         if target_cid in self._topics_forbidden:
             fallback_reason = "topics_forbidden: the group refused the bot before"
         if not fallback_reason:
-            try:
-                topic = await self._app.bot.create_forum_topic(chat_id=target_cid, name=clean_title)
-                tid = int(topic.message_thread_id)
-            except (Forbidden, BadRequest) as e:
-                fallback_reason = f"topic_create_failed: {str(e)[:180]}"
-                logger.warning(
-                    "create_forum_topic failed for chat_id=%s (%s); falling back to headless background task",
-                    target_cid,
-                    e,
-                )
-                if isinstance(e, Forbidden):
-                    self._topics_forbidden |= {target_cid}
+            if not tg_bot or not hasattr(tg_bot, "create_forum_topic"):
+                fallback_reason = "topics_unavailable"
+            else:
+                try:
+                    topic = await tg_bot.create_forum_topic(chat_id=target_cid, name=clean_title)
+                    tid = int(topic.message_thread_id)
+                except (Forbidden, BadRequest) as e:
+                    fallback_reason = f"topic_create_failed: {str(e)[:180]}"
+                    logger.warning(
+                        "create_forum_topic failed for chat_id=%s (%s); falling back to headless background task",
+                        target_cid,
+                        e,
+                    )
+                    if isinstance(e, Forbidden):
+                        self._topics_forbidden |= {target_cid}
+                except (TelegramError, TimeoutError, OSError) as e:
+                    fallback_reason = f"topic_create_failed: {str(e)[:180]}"
+                    logger.warning(
+                        "create_forum_topic failed for chat_id=%s (%s); falling back to headless background task",
+                        target_cid,
+                        e,
+                    )
         if fallback_reason:
             target_cid = requested_cid or self.config.chat_id
             tid = self._allocate_headless_task_id()
+
+        return target_cid, tid, not fallback_reason, fallback_reason
+
+    async def create_task(
+        self,
+        title: str,
+        prompt: str = "",
+        *,
+        chat_id: int | None = None,
+        work_dir: str | None = None,
+        fork_from_main: bool = False,
+    ) -> dict:
+        if not self._app:
+            raise RuntimeError("Bot application not initialized")
+        requested_cid = int(chat_id) if chat_id else 0
+        clean_title = (title or "Task").strip()[:120]
+        target_cid, tid, has_topic, fallback_reason = await self._create_task_destination(
+            clean_title, requested_cid=requested_cid
+        )
 
         resolved_dir = work_dir or self.config.work_dir
         if not os.path.isdir(resolved_dir):
@@ -421,7 +510,7 @@ class TasksMixin:
             thread_id=tid,
             title=clean_title,
             work_dir=resolved_dir,
-            has_topic=not fallback_reason,
+            has_topic=has_topic,
         )
         if fallback_reason:
             task.fallback_reason = fallback_reason
@@ -714,6 +803,317 @@ class TasksMixin:
             task.topic_deleted = False
             task.record_event("REOPENED", "manually in Telegram")
             self._save_tasks_state()
+
+    def _format_demote_handoff(
+        self,
+        task: _ChatSession,
+        *,
+        orig_prompt: str,
+        partial_reply: str,
+        elapsed_seconds: float,
+    ) -> str:
+        label = task.title or f"Task {task.thread_id}"
+        if task.has_topic:
+            link = _topic_link(task.chat_id, task.thread_id, bot_username=self._bot_username)
+            where = f"Telegram topic ({link})" if link else f"Telegram topic #{task.thread_id}"
+        else:
+            where = "headless background mode (no separate topic)"
+
+        elapsed_label = format_elapsed(elapsed_seconds) if elapsed_seconds >= 1 else f"{elapsed_seconds:g}s"
+        lines = [
+            f'[AUTO-TASK HANDOFF] The previous General turn ran longer than {elapsed_label} '
+            f'and was automatically moved to the background as Task #{task.thread_id} "{label}" ({where}).',
+            "You are a fresh General session taking over the main chat immediately in real time.",
+        ]
+        clean_prompt = (orig_prompt or "").strip()
+        if clean_prompt:
+            if len(clean_prompt) > 1200:
+                clean_prompt = clean_prompt[:1200].rstrip() + "…"
+            lines.append(f"Original request moved to Task #{task.thread_id}:\n{clean_prompt}")
+        clean_partial = (partial_reply or "").strip()
+        if clean_partial:
+            if len(clean_partial) > 1200:
+                clean_partial = clean_partial[:1200].rstrip() + "…"
+            lines.append(f"Partial output already sent to General before demotion:\n{clean_partial}")
+
+        recent_ctx = self.conversation_log.format_context(limit=10, max_chars=3000)
+        if recent_ctx:
+            lines.append(f"Recent conversation context:\n{recent_ctx}")
+
+        lines.append(
+            f"Instructions: If the user sent a message, answer it directly in real time. "
+            f"If there is no new user message yet, briefly confirm in 1 short sentence (in the conversation's language) "
+            f"that the task moved to the background and you are active here for anything else. "
+            f"Task #{task.thread_id} continues running autonomously in the background — do NOT redo its work here. "
+            f"You can inspect it with `get_task_status({task.thread_id})`, send follow-ups with "
+            f"`message_task({task.thread_id}, ...)`, or stop/close it with `close_task({task.thread_id})`. "
+            f"You will automatically receive a `[TASK EVENT]` when it finishes or needs user input."
+        )
+        return "\n\n".join(lines)
+
+    async def _cleanup_unused_demote_topic(self, bot, chat_id: int, thread_id: int) -> None:
+        if not bot or not thread_id:
+            return
+        if hasattr(bot, "delete_forum_topic"):
+            try:
+                await bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+                return
+            except Exception as e:
+                logger.debug("delete_forum_topic failed for unused demote topic %s: %s", thread_id, e)
+        if chat_id < 0 and hasattr(bot, "close_forum_topic"):
+            try:
+                await bot.close_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+            except Exception as e:
+                logger.debug("close_forum_topic failed for unused demote topic %s: %s", thread_id, e)
+
+    async def _demote_turn_to_task(self, turn, *, elapsed_seconds: float) -> bool:
+        """Move an active long-running General turn into a background Task and spin up a fresh General copy."""
+        chat = turn.chat
+        if (
+            turn.finished
+            or chat.demoted
+            or chat.is_task
+            or self._shutting_down
+            or not chat.runner.is_processing
+            or getattr(chat, "waiting_text_for_askq", None)
+            or any("ask_user_with_buttons" in name for name in turn.open_tools.values())
+        ):
+            return False
+
+        orig_cid = chat.chat_id
+        if self._chats.get(orig_cid) is not chat:
+            return False
+
+        tg_bot = getattr(turn.stream, "bot", None) or (self._app.bot if self._app else None)
+        title = _derive_auto_task_title(chat.last_prompt)
+
+        target_cid, tid, has_topic, fallback_reason = await self._create_task_destination(
+            title, requested_cid=orig_cid, bot=tg_bot
+        )
+        try:
+            # Cancel any pending inject_task before the final pre-commit check so buffered
+            # messages are neither mid-flight nor stranded on the demoted session.
+            pending_inject = chat.inject_task
+            if pending_inject is not None and not pending_inject.done():
+                pending_inject.cancel()
+                try:
+                    await pending_inject
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.debug("Error awaiting cancelled inject_task on demotion: %s", e)
+                chat.inject_task = None
+
+            waiting_for_buttons = bool(getattr(chat, "waiting_text_for_askq", None)) or any(
+                "ask_user_with_buttons" in name for name in turn.open_tools.values()
+            )
+            if (
+                turn.finished
+                or chat.demoted
+                or chat.is_task
+                or self._shutting_down
+                or not chat.runner.is_processing
+                or waiting_for_buttons
+                or self._chats.get(orig_cid) is not chat
+            ):
+                if has_topic and tg_bot is not None:
+                    await self._cleanup_unused_demote_topic(tg_bot, target_cid, tid)
+                return False
+        except BaseException:
+            if has_topic and tg_bot is not None and not chat.demoted:
+                await asyncio.shield(self._cleanup_unused_demote_topic(tg_bot, target_cid, tid))
+            raise
+
+        # --- Atomic commit (no awaits!) ---
+        chat.demoted = True
+        old_stream = turn.stream
+        old_subagents = turn.subagents
+
+        # Remove old (orig_cid, None) restart-resume entry before mutating chat identity.
+        self._remove_restart_resume_entry(chat)
+
+        # Fresh General session with cleared session_id so it does not collide with the live process.
+        new_general = _ChatSession(orig_cid, self.config)
+        new_general.runner.clear_session()
+        new_general.runner.model = chat.runner.model
+        new_general.runner.effort = chat.runner.effort
+        new_general.runner.ultracode = chat.runner.ultracode
+        new_general.debounce_timeout = chat.debounce_timeout
+
+        old_inbox = self._inbox(chat)
+        new_inbox = self._inbox(new_general)
+        new_inbox.recent.update(old_inbox.recent)
+        old_inbox.due = None
+
+        if chat.buffer:
+            new_general.buffer.extend(chat.buffer)
+            chat.buffer.clear()
+        if chat.buffer_photos:
+            new_general.buffer_photos.extend(chat.buffer_photos)
+            chat.buffer_photos.clear()
+        if chat.buffer_docs:
+            new_general.buffer_docs.extend(chat.buffer_docs)
+            chat.buffer_docs.clear()
+        if chat.buffer_triggers:
+            new_general.buffer_triggers.extend(chat.buffer_triggers)
+            chat.buffer_triggers.clear()
+        saved_pending_ctx = chat.pending_context
+        chat.pending_context = None
+
+        # Mutate the live General session into a Task session.
+        chat.chat_id = target_cid
+        chat.thread_id = tid
+        chat.has_topic = has_topic
+        chat.main_chat_id = orig_cid
+        chat.title = title
+        chat.fallback_reason = fallback_reason
+        chat.status = "working"
+        chat.status_note = ""
+        chat.last_topic_title = ""
+
+        chat.runner.session_state_path = (
+            Path(self.config.work_dir) / "data" / "sessions" / f"{target_cid}_{tid}.json"
+        )
+        if chat.runner.session_id:
+            chat.runner._save_persisted_session(chat.runner.session_id)
+        chat.runner.env_overrides["TELEGRAM_CHAT_ID"] = str(target_cid)
+        chat.runner.env_overrides["CLAUDE_TG_IS_TASK"] = "1"
+        chat.runner.env_overrides["CLAUDE_TG_TASK_ID"] = str(tid)
+        if has_topic:
+            chat.runner.env_overrides["TELEGRAM_THREAD_ID"] = str(tid)
+        else:
+            chat.runner.env_overrides.pop("TELEGRAM_THREAD_ID", None)
+
+        self.media.reassign_owner(
+            (orig_cid, None),
+            (target_cid, tid),
+            keep=new_general.buffer_photos + new_general.buffer_docs,
+        )
+
+        chat.record_event("DEMOTED", f"from main chat {orig_cid} after {int(elapsed_seconds)}s")
+        if fallback_reason:
+            chat.record_event("FALLBACK", f"background mode ({fallback_reason})")
+
+        self._tasks[(target_cid, tid)] = chat
+        self._chats[orig_cid] = new_general
+
+        new_general.pending_handoff = self._format_demote_handoff(
+            chat,
+            orig_prompt=chat.last_prompt,
+            partial_reply=turn.reply,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+        ctx = saved_pending_ctx or (type("_Ctx", (), {"bot": tg_bot})() if tg_bot is not None else None)
+        if has_topic and ctx is not None:
+            new_task_stream = self._new_stream(
+                ctx,
+                chat_id=target_cid,
+                thread_id=tid,
+                headless=False,
+            )
+        else:
+            new_task_stream = _HeadlessStream(bot=tg_bot, chat_id=target_cid)
+
+        old_chain = getattr(old_stream, "chain", None)
+        new_chain = getattr(new_task_stream, "chain", None)
+        if old_chain is not None and new_chain is not None:
+            new_chain.model = old_chain.model
+            new_chain.tool_count = old_chain.tool_count
+            new_chain.activity = old_chain.activity
+            new_chain.activity_since = old_chain.activity_since
+
+        turn.stream = new_task_stream
+        chat.stream = new_task_stream
+        if has_topic and old_subagents is not None and tg_bot is not None:
+            turn.subagents = SubagentStreamer(
+                tg_bot,
+                target_cid,
+                message_thread_id=tid,
+                work_dir=chat.work_dir,
+                in_background=lambda tool_id: any(
+                    t.tool_use_id == tool_id for t in chat.runner.background_tasks()
+                ),
+            )
+        else:
+            turn.subagents = None
+
+        self._save_tasks_state()
+        self._upsert_restart_resume_entry(chat)
+        self._notify_bg_status(chat)
+
+        # --- Post-commit Telegram UI & handoff ---
+        if old_subagents is not None:
+            try:
+                await old_subagents.stop_all()
+            except Exception as e:
+                logger.debug("Failed stopping old subagents on demotion: %s", e)
+
+        elapsed_label = format_elapsed(elapsed_seconds) if elapsed_seconds >= 1 else f"{elapsed_seconds:g}s"
+        if has_topic:
+            link = _topic_link(target_cid, tid, bot_username=self._bot_username)
+            where = f"«{title}» ({link})" if link else f"«{title}» (topic #{tid})"
+            notice = f"⏳ Taking longer than {elapsed_label} — moved to background task {where}."
+        else:
+            notice = (
+                f"⏳ Taking longer than {elapsed_label} — moved to background task "
+                f"«{title}» (#{tid}). I'll stay here and keep you updated."
+            )
+
+        if old_stream is not None:
+            try:
+                await old_stream.push_notice(notice)
+                await old_stream.finalize()
+            except Exception as e:
+                logger.warning("Failed to finalize demoted General stream: %s", e)
+
+        if has_topic:
+            prompt_preview = (chat.last_prompt or "").strip()
+            if prompt_preview and self._app is not None:
+                try:
+                    await self._show_in_topic(
+                        chat,
+                        f"📌 Task (moved from General): {prompt_preview[:3500]}",
+                    )
+                except (BadRequest, Forbidden) as e:
+                    logger.warning("Could not post prompt to demoted topic %s: %s", tid, e)
+            await self._sync_topic_title(chat, bot=tg_bot)
+            if not turn.finished:
+                try:
+                    await new_task_stream.start()
+                    if turn.reply.strip():
+                        await new_task_stream.push_notice("↪️ Continued from General")
+                    if chat.runner.routed_model:
+                        await new_task_stream.set_model(chat.runner.routed_model)
+                except Exception as e:
+                    logger.warning("Could not start demoted topic stream %s: %s", tid, e)
+
+        if ctx is not None:
+            if new_general.buffer or new_general.buffer_photos or new_general.buffer_docs:
+                await self._schedule_debounce(ctx, new_general)
+            else:
+                handoff_text = new_general.pending_handoff
+                new_general.pending_handoff = ""
+                trigger_id = uuid.uuid4().hex[:12]
+                self.conversation_log.log_trigger(
+                    handoff_text,
+                    source="auto_task_handoff",
+                    trigger_id=trigger_id,
+                    chat_id=orig_cid,
+                )
+                new_general.buffer.append(_AutoTaskHandoff(handoff_text))
+                new_general.buffer_triggers.append(trigger_id)
+                await self._schedule_debounce(ctx, new_general)
+
+        logger.info(
+            "Auto-taskified General turn (orig_chat=%s -> task_chat=%s, thread=%s, has_topic=%s, title=%r)",
+            orig_cid,
+            target_cid,
+            tid,
+            has_topic,
+            title,
+        )
+        return True
 
     async def cmd_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)

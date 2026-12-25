@@ -103,6 +103,8 @@ class StateMixin:
                 tid = normalize_thread_id(item.get("thread_id"))
                 if not tid:
                     continue
+                raw_main_cid = item.get("main_chat_id")
+                main_cid = int(raw_main_cid) if raw_main_cid else None
                 session = _ChatSession(
                     cid,
                     self.config,
@@ -110,6 +112,7 @@ class StateMixin:
                     title=str(item.get("title") or ""),
                     work_dir=item.get("work_dir") or self.config.work_dir,
                     has_topic=bool(item.get("has_topic", True)),
+                    main_chat_id=main_cid,
                 )
                 saved_status = str(item.get("status") or "idle")
                 if saved_status in ("running", "working"):
@@ -168,6 +171,8 @@ class StateMixin:
                     entry["fallback_reason"] = t.fallback_reason
                 if t.topic_deleted:
                     entry["topic_deleted"] = True
+                if t.main_chat_id is not None and t.main_chat_id != t.chat_id:
+                    entry["main_chat_id"] = t.main_chat_id
                 data.append(entry)
             tmp = self._tasks_state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

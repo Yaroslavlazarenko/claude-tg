@@ -66,10 +66,12 @@ class _ChatSession:
         title: str = "",
         work_dir: str | None = None,
         has_topic: bool = True,
+        main_chat_id: int | None = None,
     ):
         self.chat_id = chat_id
         self.thread_id: int | None = normalize_thread_id(thread_id)
         self.has_topic: bool = bool(has_topic) if self.thread_id is not None else False
+        self.main_chat_id: int | None = int(main_chat_id) if main_chat_id else None
         self.title: str = title
         self.work_dir: str = work_dir or config.work_dir
         self.status: str = "idle"  # idle | working | needs_input | done | closed
@@ -141,6 +143,10 @@ class _ChatSession:
 
         # Asking queue (for ask_user_with_buttons "Other" text input)
         self.waiting_text_for_askq: str | None = None
+
+        # Auto-taskify (demotion of long-running General turns into background Tasks)
+        self.demoted: bool = False
+        self.pending_handoff: str = ""
 
     def reset_deferred_done(self) -> None:
         self.deferred_task_done = False
