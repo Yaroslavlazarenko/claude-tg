@@ -490,6 +490,7 @@ class ClaudeTelegramBot(
                 ("cancel", "Cancel the current turn"),
                 ("cost", "Session cost"),
                 ("model", "Switch the model"),
+                ("effort", "Switch reasoning effort"),
                 ("restart", "Restart the bot"),
                 ("update", "Pull updates and restart"),
                 ("tasks", "Active tasks (topics)"),
@@ -500,8 +501,23 @@ class ClaudeTelegramBot(
             # Add custom commands
             for name in self._custom_commands:
                 commands.append((name, f"/{name}"))
-            from telegram import BotCommand
-            await app.bot.set_my_commands([BotCommand(c, d) for c, d in commands])
+            from telegram import (
+                BotCommand,
+                BotCommandScopeAllChatAdministrators,
+                BotCommandScopeAllGroupChats,
+                BotCommandScopeAllPrivateChats,
+                BotCommandScopeDefault,
+            )
+            bot_commands = [BotCommand(c, d) for c, d in commands]
+            # Register on every global scope so stale overrides (e.g. from a
+            # previous bot on the same token) never hide the menu.
+            for scope in (
+                BotCommandScopeDefault(),
+                BotCommandScopeAllPrivateChats(),
+                BotCommandScopeAllGroupChats(),
+                BotCommandScopeAllChatAdministrators(),
+            ):
+                await app.bot.set_my_commands(bot_commands, scope=scope)
             resumed_keys = await self._handle_restart_resume_on_init(app)
             if os.environ.pop("_CLAUDE_TG_RESTARTED", None):
                 restart_cid = int(os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", "0") or self.config.chat_id)

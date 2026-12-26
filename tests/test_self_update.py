@@ -236,6 +236,14 @@ class TestCmdUpdate:
             await bot._stop_background()
         commands = tg_bot.set_my_commands.call_args[0][0]
         assert any(c.command == "update" for c in commands)
+        assert any(c.command == "effort" for c in commands)
+        scope_types = {call.kwargs["scope"].type for call in tg_bot.set_my_commands.call_args_list}
+        assert scope_types == {
+            "default",
+            "all_private_chats",
+            "all_group_chats",
+            "all_chat_administrators",
+        }
 
     @pytest.mark.asyncio
     async def test_missing_repo_replies_clear_error(self, tmp_path):
