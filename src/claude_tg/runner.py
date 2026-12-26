@@ -850,6 +850,8 @@ class ClaudeRunner:
                     "This task topic is a full independent session: use subagents (`Agent`, including parallel "
                     "`Explore` or worker calls) whenever it speeds up searching across multiple files/sources, "
                     "provides independent verification, or keeps your context clean. "
+                    "When asking the user to choose between concrete options (yes/no, A vs B, confirmations), "
+                    "prefer `ask_user_with_buttons` over plain-text questions. "
                     "If blocked on a decision or approval (without ask_user_with_buttons), call "
                     "`set_task_status(status='needs_input', summary='<short question>')` so the main chat is notified. "
                     "When you finish your final reply, the bot automatically marks this task `done` and notifies the main chat."
@@ -879,7 +881,14 @@ class ClaudeRunner:
                 "You may also receive internal `[TASK EVENT]` triggers when a background task finishes (`done`) "
                 "or gets blocked (`needs_input`). Read the event payload, reply to the user with a concise summary "
                 "and topic link (or clearly ask for their decision on `needs_input`), and close finished tasks "
-                "with `close_task` when appropriate."
+                "with `close_task` when appropriate. "
+                "When asking the user to choose between concrete options (yes/no, A vs B, confirmations), "
+                "prefer `ask_user_with_buttons` over plain-text questions."
+            )
+        else:
+            duet_prompt = (
+                "When asking the user to choose between concrete options (yes/no, A vs B, confirmations) "
+                "in Telegram, prefer `ask_user_with_buttons` over plain-text questions."
             )
 
         system_prompt: dict[str, Any] = {"type": "preset", "preset": "claude_code"}
