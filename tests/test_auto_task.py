@@ -392,16 +392,14 @@ class TestAutoTaskDemotionBackgroundFallback:
 class TestAutoTaskGuardsAndRaces:
     @pytest.mark.asyncio
     async def test_does_not_demote_while_waiting_on_ask_user_with_buttons(self, tmp_path):
-        bot, ctx = _make_bot(tmp_path, chat_id=964804554, allowed="", auto_task_seconds=0.05)
+        bot, ctx = _make_bot(tmp_path, chat_id=964804554, allowed="", auto_task_seconds=0.15)
         chat = bot._get_chat(964804554)
         runner = ScriptedRunner(tmp_path, session_state_path=chat.runner.session_state_path)
         chat.runner = runner
 
         chat.buffer.append("Need your input")
-        turn_task = asyncio.create_task(bot._process_buffer(ctx, chat))
-        await _until(lambda: len(runner.prompts) == 1)
-
-        # Model calls ask_user_with_buttons and waits > auto_task_seconds for user tap
+        # Queue TOOL_USE before starting so the turn enters ask_user_with_buttons immediately
+        # without losing active_elapsed budget to _until() polling jitter on CI.
         runner.push(
             RunnerEvent(
                 type=EventType.TOOL_USE,
@@ -410,7 +408,11 @@ class TestAutoTaskGuardsAndRaces:
                 tool_id="ask1",
             )
         )
-        await asyncio.sleep(0.12)
+        turn_task = asyncio.create_task(bot._process_buffer(ctx, chat))
+        await _until(lambda: len(runner.prompts) == 1)
+
+        # Wait well past auto_task_seconds while blocked on ask_user_with_buttons
+        await asyncio.sleep(0.25)
         assert bot._tasks == {}
         assert not chat.demoted
         assert chat.is_task is False
