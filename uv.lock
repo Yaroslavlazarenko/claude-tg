@@ -141,7 +141,7 @@ wheels = [
 
 [[package]]
 name = "claude-tg"
-version = "0.10.6"
+version = "0.10.7"
 source = { editable = "." }
 dependencies = [
     { name = "claude-agent-sdk" },
