@@ -30,6 +30,7 @@ _RESTART_RESUME_MAX_AGE_SECONDS = 15 * 60
 _RESTART_RESUME_MAX_ATTEMPTS = 2
 _DEFERRED_DONE_GRACE_SECONDS = 15.0
 _RESTART_RESUME_DELAY_SECONDS = 1.5
+MAIN_TOPIC_NAME = "💬 General"
 
 
 def _topic_link(chat_id: int, thread_id: int | None, bot_username: str = "") -> str:
@@ -67,8 +68,10 @@ class _ChatSession:
         work_dir: str | None = None,
         has_topic: bool = True,
         main_chat_id: int | None = None,
+        is_main: bool = False,
     ):
         self.chat_id = chat_id
+        self.is_main: bool = bool(is_main)
         self.thread_id: int | None = normalize_thread_id(thread_id)
         self.has_topic: bool = bool(has_topic) if self.thread_id is not None else False
         self.main_chat_id: int | None = int(main_chat_id) if main_chat_id else None
@@ -93,7 +96,7 @@ class _ChatSession:
             env_overrides["CLAUDE_TG_TRIGGER_PORT"] = str(config.trigger_port)
             env_overrides["CLAUDE_TG_API_TOKEN"] = config.api_token
 
-        if self.thread_id is not None:
+        if self.thread_id is not None and not self.is_main:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}_{self.thread_id}.json"
             env_overrides["CLAUDE_TG_IS_TASK"] = "1"
             env_overrides["CLAUDE_TG_TASK_ID"] = str(self.thread_id)
@@ -101,6 +104,8 @@ class _ChatSession:
                 env_overrides["TELEGRAM_THREAD_ID"] = str(self.thread_id)
         else:
             session_state_path = Path(config.work_dir) / "data" / "sessions" / f"{chat_id}.json"
+            if self.thread_id is not None and self.has_topic:
+                env_overrides["TELEGRAM_THREAD_ID"] = str(self.thread_id)
 
         self.runner = ClaudeRunner(
             work_dir=self.work_dir,
@@ -155,7 +160,7 @@ class _ChatSession:
 
     @property
     def is_task(self) -> bool:
-        return self.thread_id is not None
+        return self.thread_id is not None and not self.is_main
 
     def record_event(self, kind: str, detail: str) -> None:
         if kind in ("USER", "TOOL", "SUBAGENT", "RESULT"):  # a step of the turn starts or ends
@@ -176,7 +181,7 @@ class _ChatSession:
             "chat_id": self.chat_id,
             "thread_id": self.thread_id,
             "has_topic": self.has_topic,
-            "title": self.title or (f"Task {self.thread_id}" if self.thread_id else "Main"),
+            "title": self.title or (f"Task {self.thread_id}" if self.is_task else "Main"),
             "work_dir": self.work_dir,
             "status": effective_status,
             "status_note": self.status_note[:300],

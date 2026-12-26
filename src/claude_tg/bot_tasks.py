@@ -13,6 +13,7 @@ from telegram.ext import ContextTypes
 from .bg_status import _task_activity_text, fit_message, format_elapsed
 from .message_context import _extract_thread_id
 from .session import (
+    MAIN_TOPIC_NAME,
     _MAX_TASK_REPORTS,
     _TASK_EVENT_MAX_CHARS,
     _TASK_STATUS_ICONS,
@@ -22,7 +23,7 @@ from .session import (
     _topic_link,
 )
 from .subagent_stream import SubagentStreamer
-from .tg_send import with_retry
+from .tg_send import topic_gone, with_retry
 from .turn_streams import _HeadlessStream
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,96 @@ class TasksMixin:
         if isinstance(allows_create, bool):
             self._allows_users_to_create_topics = allows_create
 
+    def _main_topic_lock(self, chat_id: int) -> asyncio.Lock:
+        lock = self._main_topic_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._main_topic_locks[chat_id] = lock
+        return lock
+
+    async def _ensure_main_topic(
+        self,
+        chat_id: int | None = None,
+        *,
+        bot=None,
+        force_recreate: bool = False,
+        failed_thread_id: int | None = None,
+    ) -> int | None:
+        """Ensure a dedicated main forum topic exists for a private chat with topics enabled."""
+        cid = int(chat_id) if chat_id else self.config.chat_id
+        if cid <= 0:
+            return None
+        tg_bot = bot or (self._app.bot if self._app else None)
+        if self._has_topics_enabled is not True:
+            return self.get_main_topic_id(cid)
+        if not tg_bot or not hasattr(tg_bot, "create_forum_topic"):
+            return self.get_main_topic_id(cid)
+
+        async with self._main_topic_lock(cid):
+            current = self.get_main_topic_id(cid)
+            if not force_recreate and current is not None:
+                return current
+            if (
+                force_recreate
+                and failed_thread_id is not None
+                and current is not None
+                and current != failed_thread_id
+            ):
+                return current
+            try:
+                topic = await tg_bot.create_forum_topic(chat_id=cid, name=MAIN_TOPIC_NAME)
+                new_tid = int(topic.message_thread_id)
+            except Exception as e:
+                logger.warning("Failed to create main forum topic for chat_id=%s: %s", cid, e)
+                return current
+            saved_tid = self.set_main_topic_id(cid, new_tid)
+            logger.info("Created main forum topic for chat_id=%s: thread_id=%s", cid, saved_tid)
+            return saved_tid
+
+    async def _send_main_message(
+        self,
+        bot,
+        chat_id: int,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        what: str = "message",
+        max_wait: float = 60.0,
+        use_kwargs: bool = False,
+        **kwargs,
+    ):
+        """Send a message to chat_id (defaulting to its main topic), recreating the main topic if deleted."""
+        main_tid = self.get_main_topic_id(chat_id)
+        tid = thread_id if thread_id is not None else main_tid
+        send_kwargs = dict(kwargs)
+        if tid:
+            send_kwargs["message_thread_id"] = tid
+
+        def _call():
+            if use_kwargs:
+                return bot.send_message(chat_id=chat_id, text=text, **send_kwargs)
+            return bot.send_message(chat_id, text, **send_kwargs)
+
+        try:
+            return await with_retry(_call, what=what, max_wait=max_wait)
+        except Exception as e:
+            if not (chat_id > 0 and tid and tid == main_tid and topic_gone(e)):
+                raise
+            new_tid = await self._ensure_main_topic(
+                chat_id,
+                bot=bot,
+                force_recreate=True,
+                failed_thread_id=tid,
+            )
+            if not new_tid or new_tid == tid:
+                raise
+            send_kwargs["message_thread_id"] = new_tid
+            return await with_retry(
+                _call,
+                what=f"{what} (recreated main topic)",
+                max_wait=max_wait,
+            )
+
     def _fallback_supergroup_chat_id(self) -> int | None:
         """Return a configured supergroup chat (< 0) if available."""
         if self.config.chat_id < 0:
@@ -183,14 +274,14 @@ class TasksMixin:
             msg = f"✅ [{label}] {snippet}{tail}" if snippet else f"✅ [{label}] done{tail}"
         target_cid = task.main_chat_id if getattr(task, "main_chat_id", None) is not None else task.chat_id
         try:
-            await with_retry(
-                lambda: tg_bot.send_message(
-                    chat_id=target_cid,
-                    text=msg,
-                    disable_web_page_preview=True,
-                    disable_notification=silent,
-                ),
+            await self._send_main_message(
+                tg_bot,
+                target_cid,
+                msg,
                 what=f"{status} notification of task {task.thread_id}",
+                use_kwargs=True,
+                disable_web_page_preview=True,
+                disable_notification=silent,
             )
             self.conversation_log.log_direct(msg, chat_id=target_cid)
         except Exception as e:
@@ -929,11 +1020,18 @@ class TasksMixin:
         old_stream = turn.stream
         old_subagents = turn.subagents
 
-        # Remove old (orig_cid, None) restart-resume entry before mutating chat identity.
+        # Remove old (orig_cid, old_tid) restart-resume entry before mutating chat identity.
         self._remove_restart_resume_entry(chat)
+        old_tid = chat.thread_id
 
         # Fresh General session with cleared session_id so it does not collide with the live process.
-        new_general = _ChatSession(orig_cid, self.config)
+        new_general = _ChatSession(
+            orig_cid,
+            self.config,
+            thread_id=old_tid,
+            has_topic=bool(old_tid),
+            is_main=True,
+        )
         new_general.runner.clear_session()
         new_general.runner.model = chat.runner.model
         new_general.runner.effort = chat.runner.effort
@@ -961,6 +1059,7 @@ class TasksMixin:
         chat.pending_context = None
 
         # Mutate the live General session into a Task session.
+        chat.is_main = False
         chat.chat_id = target_cid
         chat.thread_id = tid
         chat.has_topic = has_topic
@@ -985,7 +1084,7 @@ class TasksMixin:
             chat.runner.env_overrides.pop("TELEGRAM_THREAD_ID", None)
 
         self.media.reassign_owner(
-            (orig_cid, None),
+            (orig_cid, old_tid),
             (target_cid, tid),
             keep=new_general.buffer_photos + new_general.buffer_docs,
         )
@@ -1121,7 +1220,7 @@ class TasksMixin:
             return
         tasks = self.list_tasks_data(include_closed=False)
         if not tasks:
-            await update.message.reply_text("No active tasks.")
+            await self._reply_to_chat(update, context, chat, "No active tasks.")
             return
         lines = ["📋 Active tasks:"]
         for t in tasks:
@@ -1134,4 +1233,4 @@ class TasksMixin:
             act = f" — {detail}" if detail else ""
             label_id = str(t["thread_id"]) if t.get("has_topic", True) else f"bg #{t['thread_id']}"
             lines.append(f"{icon} [{label_id}] {t['title']}{act}")
-        await update.message.reply_text(fit_message(lines))
+        await self._reply_to_chat(update, context, chat, fit_message(lines))

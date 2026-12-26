@@ -294,6 +294,15 @@ class TurnsMixin:
                 logger.warning("Failed to send the hang alert: %s", e)
 
     async def _send_to_chat(self, bot, chat: _ChatSession, text: str) -> None:
+        if chat.is_main:
+            await self._send_main_message(
+                bot,
+                chat.chat_id,
+                text,
+                thread_id=chat.thread_id,
+                what="message about a turn",
+            )
+            return
         kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
         await with_retry(lambda: bot.send_message(chat.chat_id, text, **kwargs), what="message about a turn")
 
@@ -356,6 +365,17 @@ class TurnsMixin:
         if headless:
             return _HeadlessStream(bot=getattr(context, "bot", None), chat_id=cid)
         mode = self.get_tool_mode(cid)
+        main_tid = self.get_main_topic_id(cid)
+        on_topic_gone = None
+        if cid > 0 and main_tid is not None and tid == main_tid:
+            async def _recreate_main(failed_tid: int | None) -> int | None:
+                return await self._ensure_main_topic(
+                    cid,
+                    bot=getattr(context, "bot", None),
+                    force_recreate=True,
+                    failed_thread_id=failed_tid,
+                )
+            on_topic_gone = _recreate_main
         return TelegramStream(
             bot=context.bot,
             chat_id=cid,
@@ -364,6 +384,7 @@ class TurnsMixin:
             message_thread_id=tid,
             tool_mode=mode,
             outbox=self.outbox,
+            on_topic_gone=on_topic_gone,
         )
 
     async def _process_buffer(self, context: ContextTypes.DEFAULT_TYPE, chat: _ChatSession | None = None):

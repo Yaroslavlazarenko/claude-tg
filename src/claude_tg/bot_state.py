@@ -56,6 +56,47 @@ class StateMixin:
         self._save_ui_prefs()
         return normalized
 
+    def get_main_topic_id(self, chat_id: int | None = None) -> int | None:
+        """Return persisted main forum topic thread_id for chat_id, or None."""
+        cid = chat_id if chat_id is not None else self.config.chat_id
+        entry = self._ui_prefs.get(str(cid))
+        if not isinstance(entry, dict):
+            return None
+        try:
+            raw = entry.get("main_topic_id")
+            return normalize_thread_id(int(raw)) if raw else None
+        except (TypeError, ValueError):
+            return None
+
+    def set_main_topic_id(self, chat_id: int, thread_id: int | None) -> int | None:
+        """Persist main forum topic thread_id for chat_id and sync the main _ChatSession."""
+        tid = normalize_thread_id(thread_id)
+        key = str(chat_id)
+        entry = self._ui_prefs.get(key)
+        if not isinstance(entry, dict):
+            entry = {}
+        if tid is not None:
+            entry["main_topic_id"] = tid
+            self._ui_prefs[key] = entry
+        else:
+            entry.pop("main_topic_id", None)
+            if entry:
+                self._ui_prefs[key] = entry
+            else:
+                self._ui_prefs.pop(key, None)
+        self._save_ui_prefs()
+
+        main_chat = self._chats.get(chat_id)
+        if main_chat is not None:
+            main_chat.is_main = True
+            main_chat.thread_id = tid
+            main_chat.has_topic = tid is not None
+            if tid is not None:
+                main_chat.runner.env_overrides["TELEGRAM_THREAD_ID"] = str(tid)
+            else:
+                main_chat.runner.env_overrides.pop("TELEGRAM_THREAD_ID", None)
+        return tid
+
     def _stream_keyboard(self, chat_id: int) -> InlineKeyboardMarkup:
         mode = self.get_tool_mode(chat_id)
         return InlineKeyboardMarkup(

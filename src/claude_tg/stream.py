@@ -18,6 +18,7 @@ from .tg_send import (
     is_temporary,
     message_gone,
     send_markdown,
+    topic_gone,
     with_retry,
 )
 
@@ -64,9 +65,11 @@ class TelegramStream:
         message_thread_id: int | None = None,
         tool_mode: str = "compact",
         outbox: Outbox | None = None,
+        on_topic_gone=None,
     ):
         self.bot = bot
         self.outbox = outbox or Outbox(None)
+        self._on_topic_gone = on_topic_gone
         self.chat_id = chat_id
         self.message_thread_id = (
             int(message_thread_id)
@@ -291,6 +294,20 @@ class TelegramStream:
                 await self._show_message()
             self._failures = 0
         except Exception as e:
+            if topic_gone(e) and self._on_topic_gone is not None:
+                try:
+                    new_tid = await self._on_topic_gone(self.message_thread_id)
+                except Exception as rec_err:
+                    logger.warning("Failed to recreate deleted topic %s: %s", self.message_thread_id, rec_err)
+                    new_tid = None
+                if new_tid and new_tid != self.message_thread_id:
+                    self.message_thread_id = new_tid
+                    self._current_msg = None
+                    self._dirty = True
+                    self._failures = 0
+                    self._not_before = 0.0
+                    self._last_update = 0.0
+                    return
             self._dirty = True
             if isinstance(e, RetryAfter):
                 pause = flood_wait(e)
@@ -313,7 +330,7 @@ class TelegramStream:
                 **self._thread_kwargs(),
             })
         except Exception as e:
-            if is_temporary(e):
+            if is_temporary(e) or (topic_gone(e) and self._on_topic_gone is not None):
                 raise
             logger.warning("Drafts rejected, falling back to message edits: %s (text length: %d)", e, len(markdown))
             self.draft_mode = False

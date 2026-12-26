@@ -9,6 +9,7 @@ from telegram.ext import ContextTypes
 
 from . import __version__
 from .message_chain import TOOL_MODES
+from .message_context import _extract_thread_id
 from .self_update import (
     format_redacted,
     get_installed_version,
@@ -29,6 +30,25 @@ logger = logging.getLogger(__name__)
 class CommandsMixin:
     """Slash commands, built-in and from {work_dir}/commands/."""
 
+    async def _reply_to_chat(self, update: Update, context: ContextTypes.DEFAULT_TYPE, chat, text: str, **kwargs):
+        """Reply in the chat's main topic when a main-chat command arrives from «All»/General."""
+        msg = update.message
+        if (
+            chat.is_main
+            and chat.thread_id
+            and _extract_thread_id(msg, chat.chat_id) != chat.thread_id
+            and getattr(context, "bot", None) is not None
+        ):
+            return await self._send_main_message(
+                context.bot,
+                chat.chat_id,
+                text,
+                thread_id=chat.thread_id,
+                what="command reply",
+                **kwargs,
+            )
+        return await msg.reply_text(text, **kwargs)
+
     async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
         if not chat:
@@ -38,7 +58,7 @@ class CommandsMixin:
         self._forget_session(chat)
         if stream:
             await stream.finalize(cancelled=True)
-        await update.message.reply_text("🆕 Session cleared.")
+        await self._reply_to_chat(update, context, chat, "🆕 Session cleared.")
 
     @staticmethod
     async def _interrupt_turn(chat):
@@ -55,7 +75,7 @@ class CommandsMixin:
         if not chat:
             return
         if chat.runner.is_processing:
-            await update.message.reply_text("⚠️ Claude is busy. Use /cancel first.")
+            await self._reply_to_chat(update, context, chat, "⚠️ Claude is busy. Use /cancel first.")
             return
         chat.buffer.append("/compact")
         await self._process_now(context, chat)
@@ -64,8 +84,11 @@ class CommandsMixin:
         chat = self._chat_for_update(update)
         if not chat:
             return
-        await update.message.reply_text(
-            f"💰 Session cost: ${chat.session_cost:.4f}"
+        await self._reply_to_chat(
+            update,
+            context,
+            chat,
+            f"💰 Session cost: ${chat.session_cost:.4f}",
         )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -73,11 +96,11 @@ class CommandsMixin:
         if not chat:
             return
         if not chat.runner.is_processing:
-            await update.message.reply_text("Nothing running.")
+            await self._reply_to_chat(update, context, chat, "Nothing running.")
             return
         if stream := await self._interrupt_turn(chat):
             await stream.finalize(cancelled=True)
-        await update.message.reply_text("🛑 Cancelled.")
+        await self._reply_to_chat(update, context, chat, "🛑 Cancelled.")
 
     async def cmd_sa(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -85,7 +108,12 @@ class CommandsMixin:
             return
         question = " ".join(context.args).strip()
         if not question:
-            await update.message.reply_text("Usage: /sa <question> — ask a subagent in parallel with the current work")
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
+                "Usage: /sa <question> — ask a subagent in parallel with the current work",
+            )
             return
         prompt = (
             "⚡ Parallel task for a subagent. Start a SEPARATE subagent "
@@ -95,7 +123,7 @@ class CommandsMixin:
         )
         chat.buffer.append(prompt)
         await self._schedule_debounce(context, chat)
-        await update.message.reply_text(f"🤖 Subagent started in parallel: {question[:60]}")
+        await self._reply_to_chat(update, context, chat, f"🤖 Subagent started in parallel: {question[:60]}")
 
     async def cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = self._chat_for_update(update)
@@ -103,7 +131,12 @@ class CommandsMixin:
             return
         if not context.args:
             current = chat.runner.model or "default"
-            await update.message.reply_text(f"Current model: {current}\nUsage: /model <name>")
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
+                f"Current model: {current}\nUsage: /model <name>",
+            )
             return
         chat.runner.model = context.args[0]
         # Stop process so next run() starts with the new model
@@ -113,7 +146,7 @@ class CommandsMixin:
         elif chat.runner.process_alive:
             await chat.runner.stop()
             chat.reset_deferred_done()
-        await update.message.reply_text(f"Model set to: {chat.runner.model}")
+        await self._reply_to_chat(update, context, chat, f"Model set to: {chat.runner.model}")
 
     async def cmd_tools(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show or set tool call output mode (compact / full / off)."""
@@ -123,21 +156,30 @@ class CommandsMixin:
         chat_id = chat.chat_id
         if not context.args:
             mode = self.get_tool_mode(chat_id)
-            await update.message.reply_text(
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
                 self._tools_selector_text(mode),
                 reply_markup=self._tools_selector_keyboard(mode),
             )
             return
         arg = context.args[0].strip().lower()
         if arg not in TOOL_MODES:
-            await update.message.reply_text(
-                f"Unknown mode '{arg}'. Available: /tools [compact|full|off]"
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
+                f"Unknown mode '{arg}'. Available: /tools [compact|full|off]",
             )
             return
         mode = self.set_tool_mode(chat_id, arg)
         if chat.stream is not None and hasattr(chat.stream, "set_tool_mode"):
             await chat.stream.set_tool_mode(mode, reply_markup=self._stream_keyboard(chat_id))
-        await update.message.reply_text(
+        await self._reply_to_chat(
+            update,
+            context,
+            chat,
             self._tools_selector_text(mode),
             reply_markup=self._tools_selector_keyboard(mode),
         )
@@ -151,9 +193,12 @@ class CommandsMixin:
         if not context.args:
             current = "ultracode" if chat.runner.ultracode else (
                 chat.runner.effort or "default (settings.json)")
-            await update.message.reply_text(
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
                 f"Current effort: {current}\n"
-                f"Usage: /effort <low|medium|high|xhigh|max|ultracode>"
+                f"Usage: /effort <low|medium|high|xhigh|max|ultracode>",
             )
             return
         level = context.args[0].lower()
@@ -166,9 +211,12 @@ class CommandsMixin:
             chat.runner.effort = level
             reply = f"Effort set to: {level} (applies on next message)"
         else:
-            await update.message.reply_text(
+            await self._reply_to_chat(
+                update,
+                context,
+                chat,
                 f"Unknown effort '{level}'. Choose: "
-                + ", ".join(sorted(levels)) + ", ultracode"
+                + ", ".join(sorted(levels)) + ", ultracode",
             )
             return
         # Stop process so next run() starts with the new effort
@@ -178,7 +226,7 @@ class CommandsMixin:
         elif chat.runner.process_alive:
             await chat.runner.stop()
             chat.reset_deferred_done()
-        await update.message.reply_text(reply)
+        await self._reply_to_chat(update, context, chat, reply)
 
     async def _restart_process(
         self,

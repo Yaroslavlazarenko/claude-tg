@@ -135,14 +135,14 @@ class MaintenanceMixin:
         if not self._app:
             return False
         try:
-            await with_retry(
-                lambda: self._app.bot.send_message(
-                    chat_id=self.config.chat_id,
-                    text=text,
-                    disable_notification=True,
-                ),
+            await self._send_main_message(
+                self._app.bot,
+                self.config.chat_id,
+                text,
                 what="update notice",
                 max_wait=max_wait,
+                use_kwargs=True,
+                disable_notification=True,
             )
         except Exception as e:
             logger.warning("Failed to send update notification: %s", e)

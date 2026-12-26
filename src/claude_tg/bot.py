@@ -108,12 +108,20 @@ class ClaudeTelegramBot(
 
         self._chats: dict[int, _ChatSession] = {}
         self._tasks: dict[tuple[int, int], _ChatSession] = {}
+        self._main_topic_locks: dict[int, asyncio.Lock] = {}
         self._tasks_state_path = Path(config.work_dir) / "data" / "tasks.json"
         self._restart_resume_path = Path(config.work_dir) / "data" / "restart_resume.json"
         self._ui_prefs_path = Path(config.work_dir) / "data" / "ui_prefs.json"
         self._ui_prefs: dict[str, dict] = self._load_ui_prefs()
         for cid in config.get_allowed_chat_ids():
-            self._chats[cid] = _ChatSession(cid, config)
+            main_tid = self.get_main_topic_id(cid)
+            self._chats[cid] = _ChatSession(
+                cid,
+                config,
+                thread_id=main_tid,
+                has_topic=bool(main_tid),
+                is_main=True,
+            )
         self._load_tasks_state()
 
         # Custom commands from commands/ directory
@@ -166,17 +174,24 @@ class ClaudeTelegramBot(
     def _get_chat(self, chat_id: int | None = None, thread_id: int | None = None) -> _ChatSession:
         cid = chat_id if chat_id else self.config.chat_id
         tid = normalize_thread_id(thread_id)
-        if tid is not None:
-            key = (cid, tid)
-            if key not in self._tasks:
-                self._tasks[key] = _ChatSession(
-                    cid, self.config, thread_id=tid, title=f"Task {tid}"
+        main_tid = self.get_main_topic_id(cid)
+        if tid is None or (main_tid is not None and tid == main_tid):
+            if cid not in self._chats:
+                self._chats[cid] = _ChatSession(
+                    cid,
+                    self.config,
+                    thread_id=main_tid,
+                    has_topic=bool(main_tid),
+                    is_main=True,
                 )
-                self._save_tasks_state()
-            return self._tasks[key]
-        if cid not in self._chats:
-            self._chats[cid] = _ChatSession(cid, self.config)
-        return self._chats[cid]
+            return self._chats[cid]
+        key = (cid, tid)
+        if key not in self._tasks:
+            self._tasks[key] = _ChatSession(
+                cid, self.config, thread_id=tid, title=f"Task {tid}"
+            )
+            self._save_tasks_state()
+        return self._tasks[key]
 
     def _allocate_headless_task_id(self) -> int:
         """Allocate a unique positive task id outside typical Telegram topic ids."""
@@ -310,10 +325,20 @@ class ClaudeTelegramBot(
         )
         kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
         try:
-            await with_retry(
-                lambda: self._app.bot.send_message(chat.chat_id, text, disable_notification=True, **kwargs),
-                what="new session notice",
-            )
+            if chat.is_main:
+                await self._send_main_message(
+                    self._app.bot,
+                    chat.chat_id,
+                    text,
+                    thread_id=chat.thread_id,
+                    what="new session notice",
+                    disable_notification=True,
+                )
+            else:
+                await with_retry(
+                    lambda: self._app.bot.send_message(chat.chat_id, text, disable_notification=True, **kwargs),
+                    what="new session notice",
+                )
             self.conversation_log.log_direct(text, chat_id=chat.chat_id)
         except Exception as e:
             logger.warning("Could not announce the new session (chat=%s): %s", chat.chat_id, e)
@@ -435,6 +460,8 @@ class ClaudeTelegramBot(
             return
         self._error_replies[chat_id] = now
         thread_id = _extract_thread_id(update.effective_message, chat_id)
+        if thread_id is None:
+            thread_id = self.get_main_topic_id(chat_id)
         kwargs = {"message_thread_id": thread_id} if thread_id else {}
         # In the background: Telegram may be what failed, and the next update waits for this handler
         self._start_background(
@@ -483,6 +510,10 @@ class ClaudeTelegramBot(
         async def _post_init(app: Application):
             self._app = app
             await self._refresh_bot_topic_info(app.bot, force=True)
+            if self._has_topics_enabled is True:
+                for cid in self.config.get_allowed_chat_ids():
+                    if cid > 0:
+                        await self._ensure_main_topic(cid, bot=app.bot)
             # Register bot commands menu
             commands = [
                 ("clear", "New session"),
@@ -522,9 +553,16 @@ class ClaudeTelegramBot(
             if os.environ.pop("_CLAUDE_TG_RESTARTED", None):
                 restart_cid = int(os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", "0") or self.config.chat_id)
                 restart_tid = normalize_thread_id(int(os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", "0") or 0))
+                if restart_tid is None:
+                    restart_tid = self.get_main_topic_id(restart_cid)
                 if (restart_cid, restart_tid) not in resumed_keys:
-                    kwargs = {"message_thread_id": restart_tid} if restart_tid else {}
-                    await app.bot.send_message(restart_cid, "✅ Restart complete.", **kwargs)
+                    await self._send_main_message(
+                        app.bot,
+                        restart_cid,
+                        "✅ Restart complete.",
+                        thread_id=restart_tid,
+                        what="restart complete notice",
+                    )
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = self._start_background(self._watch_orphan_turns(), "orphan-turns")

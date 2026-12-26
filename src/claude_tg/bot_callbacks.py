@@ -220,16 +220,27 @@ class CallbacksMixin:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
-            send_kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
-            await with_retry(
-                lambda: context.bot.send_message(
-                    chat_id=chat.chat_id,
-                    text="✏️ Type your own answer:",
-                    **send_kwargs,
-                ),
-                what="request for a typed answer",
-                max_wait=10.0,  # other updates wait meanwhile
-            )
+            if chat.is_main:
+                await self._send_main_message(
+                    context.bot,
+                    chat.chat_id,
+                    "✏️ Type your own answer:",
+                    thread_id=chat.thread_id,
+                    what="request for a typed answer",
+                    max_wait=10.0,  # other updates wait meanwhile
+                    use_kwargs=True,
+                )
+            else:
+                send_kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
+                await with_retry(
+                    lambda: context.bot.send_message(
+                        chat_id=chat.chat_id,
+                        text="✏️ Type your own answer:",
+                        **send_kwargs,
+                    ),
+                    what="request for a typed answer",
+                    max_wait=10.0,  # other updates wait meanwhile
+                )
             return
 
         # "Done" for multi-select
