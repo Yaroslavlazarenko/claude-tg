@@ -26,4 +26,4 @@ jobs:
       - run: uv sync --locked --python ${{ matrix.python-version }}
       - run: uv run --no-sync pytest -q
       - name: No Cyrillic in the repository
-        run: "! git grep -nP '[\\x{0400}-\\x{04FF}]'"
+        run: "! git grep -InP '(*UTF)[\\x{0400}-\\x{04FF}]'"
