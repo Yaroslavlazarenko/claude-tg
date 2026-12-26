@@ -1,93 +1,54 @@
 # claude-tg
 
-**Full Claude Code — in Telegram.** Not a chatbot wrapper. The real agentic CLI with tools, MCP servers, and file access, streamed to your phone with live token updates.
+<p align="center">
+  <img src="docs/screenshots/hero-banner.png" alt="claude-tg — Full Claude Code CLI in Telegram" width="100%">
+</p>
 
-```
-pip install claude-tg
-```
+<p align="center">
+  <a href="https://github.com/Yaroslavlazarenko/claude-tg/actions/workflows/tests.yml"><img src="https://github.com/Yaroslavlazarenko/claude-tg/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
+  <a href="https://github.com/Yaroslavlazarenko/claude-tg/tags"><img src="https://img.shields.io/badge/version-0.10.7-0ea5e9" alt="Version 0.10.7"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
+  <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram%20Bot%20API-21.0%2B%20%7C%2010.3--10.4-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot API"></a>
+</p>
 
-## Why this exists
+**Full Claude Code CLI in Telegram.** Not a stateless chatbot wrapper — `claude-tg` runs persistent [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python) sessions with real tools, MCP servers, file I/O, live streaming, parallel Forum Topic tasks, voice transcription, and interactive inline buttons.
 
-Every Telegram bridge for Claude spawns a **new process per message** and scrapes stdout. That means cold starts, no context between turns, and no way to interact while Claude is thinking.
+---
 
-claude-tg keeps **one persistent Claude Code process per chat or task**, driven by the official [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python).
+## Why `claude-tg`?
 
-**What this gives you:**
-- **No startup delay** — the process is already running when your message arrives
-- **Mid-turn messages** — send something while Claude is working, it arrives in-context (not queued)
-- **Every tool works** — Bash, file I/O, MCP servers, web search — exactly like terminal
-- **Real streaming** — the answer grows in the chat, with the running command and the model that is working right now
+Most Telegram bridges spawn a **fresh CLI process per message** and scrape stdout. That causes cold starts, lost context between turns, and zero mid-turn control.
 
-Plain Python. No framework, no database, no Docker.
+`claude-tg` keeps **one persistent Claude Code process per chat or Forum Topic**:
 
-## Quick start
+- **Zero cold-start delay** — the Agent SDK session is warm and ready when your message arrives.
+- **Mid-turn stdin injection** — send follow-ups while Claude is working; they arrive in-context (debounced at `0.5s`) instead of waiting in a separate queue.
+- **Edit-aware messages** — edit any of your last 50 Telegram messages and Claude receives the updated text.
+- **Full agentic capabilities** — Bash, file read/write/edit, web tools, subagents, skills, and custom MCP servers work just like in a terminal.
+- **Pure Python, self-hosted** — no database, no Docker required; runs cleanly under `systemd` or directly from the CLI.
 
-```bash
-export TELEGRAM_BOT_TOKEN="..."    # from @BotFather
-export TELEGRAM_CHAT_ID="..."      # your Telegram user ID
-claude-tg
-```
+---
 
-On first run, the built-in MCP server for file sending is auto-registered.
+## Key Features
 
-## How it works
+### Live Streaming & Rich Formatting
+- **Native Bot API 10.4 drafts & Bot API 10.3 rich messages** — streams via `sendRichMessageDraft` in private chats (`CLAUDE_TG_DRAFT=1`) and persists GFM tables, headings, LaTeX, task lists, `<details>`, and `<tg-button>` natively (`CLAUDE_TG_RICH=1`), falling back automatically to rate-limited message edits and HTML formatting when needed.
+- **Live tool & model telemetry** — displays the active tool call while running and summarizes duration, turns, tool count, context percentage, and actual routed model(s) (captured by `header_proxy.py` via `x-routed-model` when using gateways).
+- **Configurable tool verbosity** — `/tools` switches between `compact` (live status line), `full` (every tool call), and `off`.
+- **Live subagent cards** — `SubagentStreamer` tracks spawned `Agent`/`Task` subagents in separate, live-updated Telegram messages.
+- **Smart message splitting** — splits long outputs across messages without breaking fenced code blocks, and honors the `===MSG===` delimiter for intentional multi-message replies.
 
-```
-Telegram ←→ bot.py + bot_*.py   handlers, turns, tasks, local API
-                ↕
-            runner.py            one Claude Agent SDK client per chat or task
-                ↕
-            Claude Code CLI  ←→  MCP servers, tools, files
-                ↕
-            header_proxy.py      loopback proxy, sees which model really answered
-                ↕
-            Anthropic API or your own gateway (ANTHROPIC_BASE_URL)
-```
+### Forum Topics & Parallel Tasks (Duet Mode)
+- **Isolated topic sessions** — add the bot to a supergroup with Topics enabled (`can_manage_topics` admin permission) or use Telegram DM topics; each topic gets its own Claude Code session (`data/sessions/<chat_id>_<thread_id>.json`) while **General** stays free for quick questions and orchestration.
+- **Status-synced topic titles** — topic names automatically update with status prefixes (`🔄` working, `⏳` needs input, `✅` done). Closing or reopening a topic in Telegram syncs with `data/tasks.json`, and replying in a closed topic reopens it.
+- **Auto-task demotion** — turns running longer than `CLAUDE_TG_AUTO_TASK_SECONDS` (default `90s`) in General can automatically move into a background Task/Topic while a fresh General session stays responsive (`0` disables).
+- **Context forking** — `create_task(..., fork_from_main=True)` can fork the warm General session so a spun-off topic inherits recent conversation context.
+- **Headless fallback** — when Topics are disabled, tasks still run in the background with a pinned live status card (`bg_status.py`) and stop buttons.
 
-| Module | Job |
-|--------|-----|
-| `bot.py` | App setup, session lookup, startup and shutdown |
-| `bot_messages.py`, `bot_commands.py`, `bot_callbacks.py` | Incoming messages, slash commands, buttons |
-| `bot_turns.py` | Runs a turn and feeds its events to Telegram, including turns Claude starts itself |
-| `bot_tasks.py`, `bg_status.py` | Parallel tasks and their status message |
-| `bot_restart.py`, `bot_state.py` | Continue interrupted turns, saved preferences |
-| `bot_api.py`, `api_token.py` | Local HTTP API for triggers and tasks |
-| `bot_maintenance.py`, `updater.py`, `update_guard.py`, `sdk_smoke.py` | SDK updates with a test run and rollback, idle session cleanup |
-| `runner.py`, `header_proxy.py` | Claude session, event parsing, model tracking |
-| `stream.py`, `message_chain.py`, `formatter.py` | Live message, its layout, Markdown to Telegram |
-| `tg_send.py`, `outbox.py` | Delivery with retries, answers waiting for Telegram |
-| `mcp_server.py` | MCP tools for Claude: files, messages, buttons, tasks |
-
-A background reader puts every SDK event into a queue, so output is never lost between turns, and messages sent while Claude is working go into the running turn.
-
-## Features
-
-### Streaming & persistence
-- The answer grows in place. The last line shows who is working and on what: `gemini-pro · ▶️ Bash: pytest -q · 45s · 12 tools`
-- The footer sums up the turn. If a gateway switched models on the way, it lists all of them: `⏱ 2m 10s · 4 turns · 20 tools · ctx 12% · gemini-pro ×9 → gemini-flash ×3`
-- `/tools` chooses how much you see of tool calls: `compact` (status line only), `full` (a list of every call), `off`
-- Long answers are split into several messages, without breaking code blocks
-- One session across all turns, resumed after a restart; an interrupted turn continues by itself
-- A new session starts after 24 hours without messages (`CLAUDE_TG_SESSION_TIMEOUT`), and the bot says so
-
-### Delivery
-Telegram limits and network failures do not lose answers. A finished answer is saved in `data/outbox.json` first and removed once Telegram has it. The bot waits out rate limits and keeps trying for up to 48 hours, also after a restart and in the right order. In rare cases a message can arrive twice. Answers for a deleted topic go to the main chat with a note. A turn never stops because Telegram is down.
-
-### Mid-turn interaction
-- Send messages while Claude is working — they're injected via stdin into the running conversation
-- Messages are debounced (0.5s) so rapid typing merges into one
-- Edit a message you already sent (one of the last 50), and Claude gets the corrected text
-- Cancel button on every response
-
-### Media
-- **Photos & documents** → saved locally, passed to Claude as file references
-- **Voice messages** → transcribed via Groq Whisper (free), then sent as text
-- **Files from Claude** → sent back to Telegram via built-in MCP server. Routed by extension: `.ogg/.opus` → voice message; `.mp3/.m4a/.aac/.flac/.wav` → audio; anything else → document.
-
-### Tappable buttons (`ask_user_with_buttons`)
-The built-in MCP server exposes `ask_user_with_buttons(question, options, multi_select=False, timeout=120)` which renders an `InlineKeyboardMarkup` in Telegram. The standard `AskUserQuestion` tool from the Claude Code SDK uses a terminal-only UI and shows no buttons in Telegram — use `ask_user_with_buttons` instead.
-
-To make this routing automatic, register the bundled `PreToolUse` hook in your `~/.claude/settings.json`:
+### Interactive Questions (`ask_user_with_buttons`) & Hook
+- **Readable inline keyboards** — the built-in MCP tool `ask_user_with_buttons` puts full option descriptions in the message body and compact numbered buttons below (single-select, multi-select with toggle + Done, and an automatic `Other` free-text prompt).
+- **Automatic `PreToolUse` redirect** — register `scripts/hooks/redirect_ask_to_tg_buttons.py` in `~/.claude/settings.json` to intercept terminal-only `AskUserQuestion` calls inside `claude-tg.service` while leaving normal terminal sessions untouched:
 
 ```json
 {
@@ -96,7 +57,10 @@ To make this routing automatic, register the bundled `PreToolUse` hook in your `
       {
         "matcher": "AskUserQuestion",
         "hooks": [
-          {"type": "command", "command": "/path/to/claude-tg/scripts/hooks/redirect_ask_to_tg_buttons.py"}
+          {
+            "type": "command",
+            "command": "/path/to/claude-tg/scripts/hooks/redirect_ask_to_tg_buttons.py"
+          }
         ]
       }
     ]
@@ -104,73 +68,101 @@ To make this routing automatic, register the bundled `PreToolUse` hook in your `
 }
 ```
 
-The hook detects whether Claude is running inside the `claude-tg.service` cgroup. In Telegram sessions it blocks `AskUserQuestion` and tells the model to call `ask_user_with_buttons` instead; in plain terminal sessions it does nothing.
+### Media, Voice & Interactive Review
+- **Voice transcription** — incoming voice notes are transcribed via Groq Whisper (`GROQ_API_KEY`) and forwarded as text.
+- **Photos, documents & context** — uploads are stored in `claude-tg-uploads/` (up to Telegram's 20 MB `getFile` limit) and passed by path alongside reply/quote excerpts and forward attribution; `list_recent_uploads` + `redownload_telegram_file` can recover cleaned-up files by `file_id`.
+- **Smart file delivery** — `send_telegram_file` routes `.ogg`/`.oga`/`.opus` as voice messages, `.mp3`/`.m4a`/`.aac`/`.flac`/`.wav` as audio, and everything else as documents.
+- **Tinder-style `/review`** — interactive inline review workflow configured via `{work_dir}/review_sources.json` (`/review_<slug>` jumps to a single item).
 
-### External automation (triggers)
-A local HTTP server on `127.0.0.1:9357` accepts prompts from cron jobs, monitoring scripts and CI (`CLAUDE_TG_TRIGGER_PORT=0` turns it off). Every request needs the token that the bot creates on first start in `<work dir>/data/api_token`:
+### Durable Delivery, Restart Resume & Self-Update
+- **Persistent outbox** — finished responses are written to `data/outbox.json` first and retried in order across rate limits and network outages for up to 48 hours; deleted-topic messages fall back to the main chat with a note.
+- **Restart resume** — `/restart` and `/update` gracefully stop active turns, save `restart_resume.json`, `execv` cleanly, and resume interrupted turns on startup.
+- **Self-update (`/update`)** — checks or fast-forward pulls your git checkout (`CLAUDE_TG_REPO_DIR`), reinstalls the package, and restarts cleanly.
+- **Guarded SDK auto-updater** — hourly checks for `claude-agent-sdk` test the candidate version in an isolated environment (`sdk_smoke.py`) before installing, and `UpdateGuard` rolls back automatically if the bot fails to stay healthy for 2 minutes.
 
-```bash
-cd ~   # the bot's work dir
-auth() { printf 'Authorization: Bearer %s' "$(cat data/api_token)"; }
+### Conversation History & Local Trigger API
+- **Persistent chat archive** — saves turns, triggers, and direct alerts to `data/conversation_log.jsonl` and `data/chat_history.md`, and installs the `chat-history` skill into `~/.claude/skills/chat-history/SKILL.md` on startup.
+- **Localhost HTTP server (`127.0.0.1:9357`)** — accepts external prompts and `DIRECT:` notifications from cron/CI scripts plus `/tasks` endpoints for `claude-tg-mcp`, authenticated via `{CLAUDE_WORK_DIR}/data/api_token`.
 
-# Prompt goes through Claude
-auth | curl -H @- -d "Summarize today's git log" localhost:9357
+---
 
-# Bypass Claude, send directly to Telegram
-auth | curl -H @- -d "DIRECT:Deploy complete ✅" localhost:9357
+## Architecture
+
+```mermaid
+flowchart LR
+    TG["Telegram<br/>(DM / Forum Topics / Buttons)"] <--> BOT["bot.py + Mixins<br/>(messages, commands, callbacks, tasks)"]
+    BOT <--> OUTBOX["outbox.py + conversation_log.py<br/>(48h retry queue & transcript)"]
+    BOT <--> RUNNER["runner.py<br/>(persistent Agent SDK session per chat/topic)"]
+    RUNNER <--> CLI["Claude Code CLI<br/>(tools, subagents, skills)"]
+    CLI <--> MCP["mcp_server.py (claude-tg-mcp)<br/>(13 MCP tools)"]
+    MCP <--> API["bot_api.py<br/>(127.0.0.1:9357 Task & Trigger API)"]
+    CLI <--> PROXY["header_proxy.py<br/>(loopback x-routed-model tracker)"]
+    PROXY <--> LLM["Anthropic API / Custom Gateway<br/>(ANTHROPIC_BASE_URL)"]
 ```
 
-`-H @-` keeps the token out of the process list, where other users could read it. The header `X-Claude-TG-Token: <token>` works too.
+<details>
+<summary><strong>Module Reference</strong></summary>
 
-Prompts queue if Claude is busy. Requests without the token get a 401. The token file is readable only by the bot's user: a prompt sent here runs with all of Claude's permissions, so treat the token like a password. To change it, delete the file and restart the bot, or set your own in `CLAUDE_TG_API_TOKEN`.
+| Module | Responsibility |
+|--------|----------------|
+| `__main__.py`, `config.py` | CLI entrypoint (`--work-dir`, `--verbose`), env config, `.mcp.json` & skill auto-registration |
+| `bot.py`, `bot_messages.py`, `bot_commands.py`, `bot_callbacks.py` | Telegram app lifecycle, debounced message handling, slash commands, inline button callbacks |
+| `bot_turns.py`, `turn_streams.py`, `subagent_stream.py` | Streaming turns to Telegram, turn footers, headless streams, live subagent cards |
+| `bot_tasks.py`, `bg_status.py`, `session.py` | Forum Topic parallel tasks, auto-task demotion, background task status card, session store |
+| `bot_restart.py`, `bot_state.py`, `outbox.py`, `tg_send.py` | Restart resume, persisted UI prefs, durable 48h outbox, Bot API 10.3/10.4 delivery |
+| `bot_api.py`, `api_token.py` | Localhost HTTP API for external triggers (`DIRECT:` / prompts) and `/tasks` |
+| `runner.py`, `header_proxy.py` | Persistent Claude Agent SDK client per chat/topic, event queue, routed-model header proxy |
+| `stream.py`, `message_chain.py`, `formatter.py` | Rate-limited draft/edit streamer, code-block-safe splitting, Markdown-to-Telegram formatting |
+| `mcp_server.py`, `askq_ui.py` | `claude-tg-mcp` stdio server exposing 13 Telegram & Task MCP tools |
+| `media.py`, `review.py`, `conversation_log.py` | Upload storage, Groq Whisper transcription, `/review` artifact workflow, JSONL/MD history |
+| `bot_maintenance.py`, `updater.py`, `update_guard.py`, `sdk_smoke.py`, `self_update.py` | Isolated SDK trial & rollback guard, idle session reaping, git-backed `/update` |
 
-### Forum Topics / Parallel Tasks (Claude Duet-style)
-Add the bot to a Telegram **supergroup with Topics enabled** and grant it the **`can_manage_topics`** admin permission (so it can create, rename, and close topics).
+</details>
 
-Configure your IDs in `.env`:
-```bash
-TELEGRAM_CHAT_ID=<your-user-id-or-supergroup-id>
-TELEGRAM_ALLOWED_CHAT_IDS=-1001234567890
-CLAUDE_TG_TRIGGER_PORT=9357
-```
+---
 
-Without topics, tasks run in the background: one pinned status message shows what each of them is doing (`running: npm test`, `waiting for 2 subagents`) with a stop button, and the main chat gets the result.
+## Quick Start
 
-Each Forum Topic gets its own isolated Claude Code session (`data/sessions/<chat_id>_<thread_id>.json`), while the General topic stays responsive for quick questions and orchestration. The built-in MCP server exposes:
-- `create_task(title, prompt, work_dir="")` — create a topic and immediately start a parallel session
-- `list_tasks()` — list active tasks with status and activity
-- `get_task_status(thread_id)` — inspect recent events and progress
-- `message_task(thread_id, message)` — send a follow-up instruction to a running or idle task
-- `set_task_status(status, summary="", thread_id=0)` — update status (`working`, `needs_input`, `done`) and wake the main chat
-- `close_task(thread_id)` — stop the session and close or delete the topic
+### Requirements
+- **Python 3.11+**
+- **[Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code)** installed and authenticated (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`)
+- **Telegram Bot Token** from [@BotFather](https://t.me/BotFather)
+- Optional: [`uv`](https://docs.astral.sh/uv/) (recommended for tool install & guarded SDK auto-updates) and `GROQ_API_KEY` (for voice transcription)
 
-Topic titles automatically reflect status prefixes (`🔄` working, `⏳` needs input, `✅` done). Manually closing or reopening a topic in Telegram syncs back to `data/tasks.json`; replying inside a closed topic automatically reopens it to `working`.
+### Install & Run
 
-> **Tip:** `CLAUDE_TG_TRIGGER_PORT` powers the localhost Task API used by the MCP tools. It defaults to `9357`; set it to `0` to disable both triggers and the Task API.
-
-### Conversation log & skill
-All messages (user, assistant, triggers, direct, review) are persisted to `data/conversation_log.jsonl` and mirrored to a human-readable transcript `data/chat_history.md`. On startup, `claude-tg` installs the `chat-history` skill into `~/.claude/skills/chat-history/SKILL.md` so Claude knows to search `data/chat_history.md` with `Grep`/`Read` whenever you ask to recall earlier conversations. The built-in MCP tool `get_conversation_context` also exposes the latest turns.
-
-### Commands
-| Command | Description |
-|---------|-------------|
-| `/clear` | Reset session |
-| `/compact` | Compact conversation context |
-| `/cancel` | Stop current task |
-| `/cost` | Show session spend |
-| `/model <name>` | Switch model on the fly |
-| `/effort <level>` | Set reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`/`ultracode`) |
-| `/tasks` | List active tasks and what they are doing |
-| `/tools <mode>` | Show tool calls as `compact`, `full` or `off` |
-| `/sa <question>` | Launch a parallel subagent without interrupting the current turn |
-| `/review` | Interactive Tinder-style artifact review (`/review_<slug>` for a single item) |
-| `/restart` | Restart the bot; running turns continue afterwards |
-
-## Running as a service (VPS)
+Install the latest release from GitHub (recommended) or PyPI:
 
 ```bash
+# Latest from GitHub main
+uv tool install git+https://github.com/Yaroslavlazarenko/claude-tg
+
+# Or from PyPI
 uv tool install claude-tg
 ```
+
+Configure environment variables (see [`.env.example`](.env.example)):
+
+```bash
+export TELEGRAM_BOT_TOKEN="123456789:your-bot-token-here"
+export TELEGRAM_CHAT_ID="your-telegram-user-id"
+claude-tg --work-dir /path/to/your/workspace
+```
+
+On first startup, `claude-tg` automatically registers `claude-tg-mcp` in `{CLAUDE_WORK_DIR}/.mcp.json` and installs the `chat-history` skill into `~/.claude/skills/chat-history/SKILL.md`.
+
+### CLI Options
+
+```text
+claude-tg [--work-dir DIR] [-v | --verbose]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--work-dir DIR` | Working directory for Claude Code (overrides `CLAUDE_WORK_DIR`, defaults to cwd) |
+| `-v`, `--verbose` | Show tool results in expandable blockquotes (`CLAUDE_TG_VERBOSE=1`) |
+
+### Running as a `systemd` Service
 
 ```ini
 # /etc/systemd/system/claude-tg.service
@@ -181,8 +173,8 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/path/to/.env
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
-ExecStart=%h/.local/bin/claude-tg --work-dir /path/to/workspace
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/home/ubuntu/.local/bin/claude-tg --work-dir /path/to/workspace
 Restart=always
 RestartSec=5
 
@@ -190,70 +182,123 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-(In a system unit rather than a user unit, replace `%h` with your home directory, e.g. `/home/ubuntu`.)
-
 ```bash
-systemctl enable --now claude-tg
+sudo systemctl enable --now claude-tg
 ```
 
-> **Running as root?** Claude Code refuses to skip permission checks for root unless it runs in a sandbox. claude-tg sets `IS_SANDBOX=1` for its Claude process.
+> **Running as `root`?** Claude Code refuses `bypassPermissions` as root unless sandboxed; `claude-tg` sets `IS_SANDBOX=1` for its Claude subprocess automatically.
 
-### Security
-Claude runs without permission prompts (`bypassPermissions`) as the user that runs the bot. Whoever can write to the bot can do everything that user can.
-- Only the chats in `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_CHAT_IDS` are served. In a group, that means **every member**: allow only groups where you trust everyone.
-- The local API needs its token (see above).
-- Chat logs, uploads and answers waiting for delivery are stored unencrypted in the work dir. Uploads are deleted with their session (`/clear` or the inactivity limit).
-
-### SDK updates
-Every hour the bot looks for a new `claude-agent-sdk`, which includes the Claude Code CLI.
-
-1. The new version is tried in a separate environment: imports, the CLI, and one short turn with your model. If the turn fails with the current version too, the check is repeated later. If only the new version fails, it is skipped.
-2. Exactly the tested packages are installed, once the bot is idle.
-3. After two minutes of normal running the update is confirmed. If the bot cannot start before that, the previous packages are restored automatically.
-
-The bot tells you about updates, skipped versions and rollbacks. The state is in `data/sdk_update.json`. This needs `uv` and an API key or token in the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`).
+---
 
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TELEGRAM_BOT_TOKEN` | *required* | Bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | *required* | Your Telegram user ID or supergroup ID |
-| `TELEGRAM_ALLOWED_CHAT_IDS` | — | Comma-separated additional allowed chat IDs (e.g. supergroup with Topics) |
-| `CLAUDE_WORK_DIR` | cwd | Working directory for Claude |
-| `CLAUDE_TG_MODEL` | — | Override Claude model |
-| `CLAUDE_TG_MAX_BUDGET` | — | Max budget in USD |
-| `CLAUDE_TG_TRIGGER_PORT` | `9357` | Localhost port for triggers & Task API (`0` disables) |
-| `CLAUDE_TG_API_TOKEN` | auto | Token for that port; by default created in `{CLAUDE_WORK_DIR}/data/api_token` |
-| `CLAUDE_TG_TURN_STATE_PATH` | auto | Path to live `turn.json` (uses `/run/claude-tg/turn.json` if writable, else `{CLAUDE_WORK_DIR}/data/turn.json`) |
-| `CLAUDE_TG_TOOL_MODE` | `compact` | Default for `/tools`: `compact`, `full` or `off` |
-| `CLAUDE_TG_VERBOSE` | `0` | Show tool results in chat |
-| `CLAUDE_TG_SESSION_TIMEOUT` | `86400` | Start a new session after this much inactivity (sec) |
-| `CLAUDE_TG_IDLE_REAP_SECONDS` | `1800` | Stop an idle Claude process after this time; the session resumes with the next message (sec) |
-| `CLAUDE_TG_UPDATE_INTERVAL` | `2.0` | Telegram edit interval (sec) |
-| `CLAUDE_TG_CLAUDE_UPDATE_INTERVAL` | `3600` | Auto-update check interval for `claude-agent-sdk` (sec, `0` disables) |
-| `CLAUDE_TG_CLAUDE_UPDATE_NOTIFY` | `1` | Tell the chat about SDK updates, skipped versions and rollbacks (`1`/`0`) |
-| `CLAUDE_TG_TASK_EVENT_MAX_CHARS` | `24000` | Longest task report passed to the main chat; the full text is saved in `data/task_reports/` |
-| `CLAUDE_TG_AUTO_TASK_SECONDS` | `90` | Move a long-running General turn to a background Task and spawn a fresh General copy (`0` disables) |
-| `CLAUDE_TG_RICH` | `1` | Native Bot API 10.3 rich message rendering (`1`/`0`) |
-| `CLAUDE_TG_DRAFT` | `1` | Stream into a native draft in private chats, needs `CLAUDE_TG_RICH` (`1`/`0`) |
-| `GROQ_API_KEY` | — | Groq key for voice transcription |
+| `TELEGRAM_BOT_TOKEN` | *required* | Bot token from `@BotFather` |
+| `TELEGRAM_CHAT_ID` | *required* | Primary allowed Telegram user ID or supergroup ID |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | — | Comma/space-separated extra allowed chat IDs (e.g. Topics supergroup) |
+| `CLAUDE_WORK_DIR` | `cwd` | Working directory for Claude Code and `data/` state |
+| `CLAUDE_TG_REPO_DIR` | auto | Local git checkout path used by `/update` |
+| `CLAUDE_TG_MODEL` | — | Default model override (e.g. `claude-sonnet-5-6`) |
+| `CLAUDE_TG_MAX_BUDGET` | — | Max budget per session in USD |
+| `CLAUDE_TG_TRIGGER_PORT` | `9357` | Localhost port for triggers & Task API (`0` disables both) |
+| `CLAUDE_TG_API_TOKEN` | auto | Bearer token for localhost HTTP API (auto-generated in `{CLAUDE_WORK_DIR}/data/api_token`) |
+| `CLAUDE_TG_TURN_STATE_PATH` | auto | Live `turn.json` path (`/run/claude-tg/turn.json` if writable, else `{CLAUDE_WORK_DIR}/data/turn.json`) |
+| `CLAUDE_TG_TOOL_MODE` | `compact` | Default `/tools` mode: `compact`, `full`, or `off` |
+| `CLAUDE_TG_VERBOSE` | `0` | Show tool results in chat (`1`/`0`) |
+| `CLAUDE_TG_RICH` | `1` | Enable Bot API 10.3 `sendRichMessage` GFM rendering (`1`/`0`) |
+| `CLAUDE_TG_DRAFT` | `1` | Stream into native Bot API 10.4 drafts in private chats, requires `CLAUDE_TG_RICH=1` (`1`/`0`) |
+| `CLAUDE_TG_UPDATE_INTERVAL` | `2.0` | Minimum interval between Telegram message edits while streaming (seconds) |
+| `CLAUDE_TG_SESSION_TIMEOUT` | `86400` | Start a new Claude session after this much inactivity (seconds) |
+| `CLAUDE_TG_IDLE_REAP_SECONDS` | `1800` | Stop an idle Claude subprocess after N seconds; next message resumes the session |
+| `CLAUDE_TG_AUTO_TASK_SECONDS` | `90` | Auto-demote long General turns to a background Task/Topic (`0` disables) |
+| `CLAUDE_TG_TASK_EVENT_MAX_CHARS` | `24000` | Max task report characters sent to main chat; full reports saved in `data/task_reports/` |
+| `CLAUDE_TG_CLAUDE_UPDATE_INTERVAL` | `3600` | Hourly check interval for `claude-agent-sdk` updates (`0` disables) |
+| `CLAUDE_TG_CLAUDE_UPDATE_NOTIFY` | `1` | Notify chat on SDK updates, skipped versions, and rollbacks (`1`/`0`) |
+| `GROQ_API_KEY` | — | Groq API key for Whisper voice message transcription |
+| `LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, etc.) |
 
-## Requirements
+---
 
-- Python 3.11+
-- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed and authenticated
-- Telegram bot from [@BotFather](https://t.me/BotFather)
+## Commands & MCP Tools
+
+### Telegram Bot Commands
+
+| Command | Description |
+|---------|-------------|
+| `/clear` | Stop current session and start fresh |
+| `/compact` | Compact conversation context |
+| `/cancel` | Cancel the active turn |
+| `/cost` | Show accumulated session cost |
+| `/model [name]` | Show or switch the active model |
+| `/effort [level]` | Set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultracode`) |
+| `/tasks` | List active Forum Topic / background tasks and their status |
+| `/tools [mode]` | Set tool output visibility (`compact`, `full`, `off`) or open inline selector |
+| `/sa <question>` | Launch a parallel subagent without interrupting the active turn |
+| `/review` | Start interactive artifact review (`/review_<slug>` for a single item) |
+| `/restart` | Restart the bot gracefully and resume interrupted turns |
+| `/update [check\|force]` | Check for updates or `git pull --ff-only`, reinstall, and restart |
+
+Executable scripts placed in `{CLAUDE_WORK_DIR}/commands/` are also auto-registered as `/<name>` slash commands (supporting `PHOTO:<path>` stdout lines for image replies).
+
+### Built-in MCP Tools (`claude-tg-mcp`)
+
+| Tool | Purpose |
+|------|---------|
+| `send_telegram_message` | Proactive rich-Markdown push to Telegram (auto-chunks at 4000 chars) |
+| `send_telegram_file` | Send voice notes, audio, or documents routed by file extension |
+| `send_telegram_widget` | Send sandboxed Bot API 10.4 interactive HTML widgets (`sendWidget`) |
+| `ask_user_with_buttons` | Ask single/multi-select inline keyboard questions with `Other` text fallback |
+| `get_conversation_context` | Read recent chat history across user, assistant, trigger, and direct logs |
+| `list_recent_uploads` | List recent Telegram uploads with timestamps and `file_id`s |
+| `redownload_telegram_file` | Re-download an earlier Telegram upload by `file_id` |
+| `create_task` | Create a parallel Forum Topic Task and start it immediately (`fork_from_main` supported) |
+| `list_tasks` | List active Tasks with status, background items, and `thread_id` |
+| `get_task_status` | Inspect live progress and recent events for a Task |
+| `message_task` | Send follow-up instructions into a running or idle Task |
+| `set_task_status` | Set `working`, `needs_input`, or `done` and wake the main chat |
+| `close_task` | Stop a Task session and close or delete its Telegram topic |
+
+---
+
+## Local Trigger API
+
+When `CLAUDE_TG_TRIGGER_PORT` is non-zero (default `9357`), cron jobs, monitoring scripts, and webhooks on localhost can inject prompts or send direct notifications:
+
+```bash
+cd /path/to/your/workspace
+auth() { printf 'Authorization: Bearer %s' "$(cat data/api_token)"; }
+
+# Send a prompt through Claude
+auth | curl -H @- -d "Summarize today's git log" http://127.0.0.1:9357
+
+# Send directly to Telegram (bypasses Claude; supports ===MSG=== splits)
+auth | curl -H @- -d "DIRECT:Deploy complete" http://127.0.0.1:9357
+```
+
+---
+
+## Security & Privacy
+
+- **Full host permissions** — Claude runs with `bypassPermissions` as the OS user running `claude-tg`. Anyone in `TELEGRAM_CHAT_ID` or `TELEGRAM_ALLOWED_CHAT_IDS` can execute commands as that user; in groups, **every member** can trigger the bot.
+- **Localhost-only API** — `bot_api.py` binds exclusively to `127.0.0.1` and requires the bearer token (`0600` file in `data/api_token`, or `CLAUDE_TG_API_TOKEN`); proxy env vars are ignored by `claude-tg-mcp` so tokens never leave localhost.
+- **Unencrypted local state** — transcripts (`data/chat_history.md`, `data/conversation_log.jsonl`), outbox messages (`data/outbox.json`), and uploads (`claude-tg-uploads/`) live unencrypted in `CLAUDE_WORK_DIR`. Keep `CLAUDE_WORK_DIR` permissions private.
+
+---
 
 ## Development
 
 ```bash
+git clone https://github.com/Yaroslavlazarenko/claude-tg.git
+cd claude-tg
 uv sync
 uv run pytest -q
 ```
 
-`tests/fake_anthropic.py` is a small scripted model server. It lets tests run the real Claude Code CLI without an API key.
+[`tests/fake_anthropic.py`](tests/fake_anthropic.py) provides a scripted local Anthropic server so the full test suite exercises the real Claude Code CLI without an API key.
+
+---
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Yaroslavlazarenko
