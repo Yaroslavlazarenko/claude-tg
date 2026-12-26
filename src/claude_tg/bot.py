@@ -98,6 +98,7 @@ class ClaudeTelegramBot(
         self._stale_session_watcher: asyncio.Task | None = None
         self._bg_status_watcher: asyncio.Task | None = None
         self._restart_resume_task: asyncio.Task | None = None
+        self._update_lock = asyncio.Lock()
         self._shutting_down: bool = False
         self._error_replies: dict[int, float] = {}  # chat_id → when it was last told about an error
         self._bot_username: str = ""
@@ -490,6 +491,7 @@ class ClaudeTelegramBot(
                 ("cost", "Session cost"),
                 ("model", "Switch the model"),
                 ("restart", "Restart the bot"),
+                ("update", "Pull updates and restart"),
                 ("tasks", "Active tasks (topics)"),
                 ("tools", "Tool output (compact/full/off)"),
                 ("review", "Review content"),
@@ -567,6 +569,7 @@ class ClaudeTelegramBot(
         on_command("model", self.cmd_model)
         on_command("effort", self.cmd_effort)
         on_command("restart", self.cmd_restart)
+        on_command("update", self.cmd_update)
         on_command("tasks", self.cmd_tasks)
         on_command("tools", self.cmd_tools)
         on_command("sa", self.cmd_sa)

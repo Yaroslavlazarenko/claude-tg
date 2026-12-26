@@ -38,6 +38,7 @@ class Config:
         self.chat_id: int = parsed_ids[0] if parsed_ids else 0
         self.allowed_chat_ids: set[int] = set(parsed_ids)
         self.work_dir: str = os.environ.get("CLAUDE_WORK_DIR", os.getcwd())
+        self.repo_dir: str | None = (os.environ.get("CLAUDE_TG_REPO_DIR") or "").strip() or None
         self.verbose: bool = os.environ.get("CLAUDE_TG_VERBOSE", "0") == "1"
         self.model: str | None = os.environ.get("CLAUDE_TG_MODEL")
         self.max_budget: float | None = (

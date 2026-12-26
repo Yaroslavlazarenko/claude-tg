@@ -7,7 +7,21 @@ import sys
 from telegram import Update
 from telegram.ext import ContextTypes
 
+from . import __version__
 from .message_chain import TOOL_MODES
+from .self_update import (
+    format_redacted,
+    get_installed_version,
+    git_current_branch,
+    git_fetch_tags,
+    git_log_oneline,
+    git_pull_ff_only,
+    git_rev_parse,
+    git_status_porcelain,
+    read_pyproject_version,
+    reinstall_package,
+    resolve_repo_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,16 +180,19 @@ class CommandsMixin:
             chat.reset_deferred_done()
         await update.message.reply_text(reply)
 
-    async def cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        chat = self._chat_for_update(update)
-        if not chat:
-            return
-        bot = getattr(context, "bot", None)
+    async def _restart_process(
+        self,
+        chat,
+        bot,
+        message,
+        announcement: str = "🔄 Restarting bot...",
+    ):
+        """Gracefully stop sessions and background tasks, announce restart, and execv."""
         await self._end_sessions(bot=bot)
         await self._stop_background()
         await self._bg_status.cleanup_message(bot=bot, timeout=2.0)
         try:
-            await asyncio.wait_for(update.message.reply_text("🔄 Restarting bot..."), timeout=5.0)
+            await asyncio.wait_for(message.reply_text(announcement), timeout=5.0)
         except Exception as e:  # everything is stopped by now, there is no way back
             logger.warning("Could not announce the restart: %r", e)
         os.environ["_CLAUDE_TG_RESTARTED"] = "1"
@@ -185,6 +202,194 @@ class CommandsMixin:
         else:
             os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
         os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+    async def cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+        bot = getattr(context, "bot", None)
+        await self._restart_process(chat, bot, update.message)
+
+    def _get_update_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_update_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._update_lock = lock
+        return lock
+
+    async def cmd_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Pull the latest claude-tg update, reinstall, and restart cleanly."""
+        chat = self._chat_for_update(update)
+        if not chat:
+            return
+
+        args = [a.strip().lower() for a in (getattr(context, "args", None) or []) if a.strip()]
+        check_only = False
+        force = False
+        for arg in args:
+            if arg == "check":
+                check_only = True
+            elif arg in ("force", "--force"):
+                force = True
+            else:
+                await update.message.reply_text(
+                    f"Unknown option '{arg}'. Usage: /update [check|force]"
+                )
+                return
+
+        if check_only and force:
+            await update.message.reply_text("Usage: /update [check|force]")
+            return
+
+        lock = self._get_update_lock()
+        if lock.locked():
+            await update.message.reply_text("⏳ An update is already in progress.")
+            return
+
+        async with lock:
+            await self._run_self_update(update, context, chat, check_only=check_only, force=force)
+
+    async def _run_self_update(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat,
+        *,
+        check_only: bool,
+        force: bool,
+    ):
+        configured = getattr(self.config, "repo_dir", None)
+        repo_dir = resolve_repo_dir(configured)
+        if repo_dir is None:
+            await update.message.reply_text(
+                "❌ Could not locate the claude-tg git repository.\n"
+                "Set CLAUDE_TG_REPO_DIR to your local checkout path, or update manually."
+            )
+            return
+
+        current_version = __version__
+        try:
+            branch = await git_current_branch(repo_dir)
+            head_res = await git_rev_parse(repo_dir, "HEAD", short=True)
+            if not head_res.ok:
+                await update.message.reply_text(
+                    f"❌ Failed to read current commit:\n{format_redacted(head_res.error_text)}"
+                )
+                return
+            old_commit = head_res.stdout.strip()
+
+            status_res = await git_status_porcelain(repo_dir)
+            if not status_res.ok:
+                await update.message.reply_text(
+                    f"❌ Failed to check git status:\n{format_redacted(status_res.error_text)}"
+                )
+                return
+            dirty_output = status_res.stdout.strip()
+
+            if check_only:
+                fetch_res = await git_fetch_tags(repo_dir)
+                if not fetch_res.ok:
+                    await update.message.reply_text(
+                        f"❌ git fetch failed:\n{format_redacted(fetch_res.error_text)}"
+                    )
+                    return
+                upstream_res = await git_rev_parse(repo_dir, "@{u}", short=True)
+                if not upstream_res.ok:
+                    await update.message.reply_text(
+                        f"⚠️ No upstream branch configured for {branch} ({old_commit}).\n"
+                        f"{format_redacted(upstream_res.error_text)}"
+                    )
+                    return
+                upstream_commit = upstream_res.stdout.strip()
+                dirty_note = "\n⚠️ Working tree has local changes." if dirty_output else ""
+                if upstream_commit == old_commit:
+                    await update.message.reply_text(
+                        f"✅ Already up to date (v{current_version}, {old_commit} on {branch}).{dirty_note}"
+                    )
+                    return
+                changes = await git_log_oneline(repo_dir, old_commit, "@{u}")
+                if not changes:
+                    await update.message.reply_text(
+                        f"ℹ️ Local branch {branch} ({old_commit}) differs from upstream ({upstream_commit}).{dirty_note}"
+                    )
+                    return
+                await update.message.reply_text(
+                    f"🆕 Update available on {branch} ({old_commit}..{upstream_commit}):\n"
+                    f"{changes}\n\n"
+                    f"Run /update to install.{dirty_note}"
+                )
+                return
+
+            if dirty_output:
+                await update.message.reply_text(
+                    "❌ Working tree has uncommitted changes; aborting update so local changes are not clobbered:\n"
+                    f"{format_redacted(dirty_output)}"
+                )
+                return
+
+            fetch_res = await git_fetch_tags(repo_dir)
+            if not fetch_res.ok:
+                await update.message.reply_text(
+                    f"❌ git fetch failed:\n{format_redacted(fetch_res.error_text)}"
+                )
+                return
+
+            pull_res = await git_pull_ff_only(repo_dir)
+            if not pull_res.ok:
+                await update.message.reply_text(
+                    f"❌ git pull --ff-only failed (branch may have diverged):\n"
+                    f"{format_redacted(pull_res.error_text)}"
+                )
+                return
+
+            new_head_res = await git_rev_parse(repo_dir, "HEAD", short=True)
+            if not new_head_res.ok:
+                await update.message.reply_text(
+                    f"❌ Failed to read updated commit:\n{format_redacted(new_head_res.error_text)}"
+                )
+                return
+            new_commit = new_head_res.stdout.strip()
+
+            if new_commit == old_commit and not force:
+                await update.message.reply_text(
+                    f"✅ Already up to date (v{current_version}, {old_commit} on {branch})."
+                )
+                return
+
+            ok, method, detail = await reinstall_package(repo_dir)
+            if not ok:
+                await update.message.reply_text(
+                    f"❌ Package reinstall failed ({method}):\n{detail}"
+                )
+                return
+
+            new_version = read_pyproject_version(repo_dir) or get_installed_version() or current_version
+            if new_commit != old_commit:
+                changes = await git_log_oneline(repo_dir, old_commit, new_commit)
+                version_label = (
+                    f"v{current_version} → v{new_version}"
+                    if new_version != current_version
+                    else f"v{new_version}"
+                )
+                header = f"🔄 Updated {version_label} ({old_commit}..{new_commit} on {branch})"
+                body = f"\n{changes}" if changes else ""
+            else:
+                header = f"🔄 Reinstalled v{new_version} ({new_commit} on {branch}, forced)"
+                body = ""
+
+            announcement = f"{header} via {method}.{body}\nRestarting bot..."
+            if len(announcement) > 4000:
+                announcement = announcement[:3980].rstrip() + "\n…\nRestarting bot..."
+
+            bot = getattr(context, "bot", None)
+            await self._restart_process(chat, bot, update.message, announcement=announcement)
+        except asyncio.TimeoutError:
+            await update.message.reply_text("⏱ Update command timed out.")
+        except Exception as e:
+            logger.exception("Self-update failed")
+            await update.message.reply_text(
+                f"❌ Update failed: {format_redacted(str(e))}"
+            )
 
     # --- Custom commands (from {work_dir}/commands/ directory) ---
 
