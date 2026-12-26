@@ -355,3 +355,128 @@ class TestCmdRestart:
             os.environ.pop("_CLAUDE_TG_RESTARTED", None)
             os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", None)
             os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
+
+    @pytest.mark.asyncio
+    async def test_post_init_remaps_cleared_main_topic_and_keeps_resume_on_init_failure(self, tmp_path):
+        from telegram.error import BadRequest
+
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot.config.trigger_port = 0
+        bot.set_main_topic_id(964804554, 1873763)
+        main_chat = bot._get_chat(964804554)
+        main_chat.runner.session_id = "sess-main-dm"
+        bot._schedule_debounce = AsyncMock()
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                id=999,
+                username="test_bot",
+                has_topics_enabled=False,
+                allows_users_to_create_topics=False,
+            )
+        )
+        now = time.time()
+        bot._restart_resume_path.parent.mkdir(parents=True, exist_ok=True)
+        bot._restart_resume_path.write_text(
+            json.dumps([
+                {
+                    "chat_id": 964804554,
+                    "thread_id": 1873763,
+                    "stream_message_id": None,
+                    "msg_text": "",
+                    "last_tool_summary": "Bash(ls)",
+                    "last_prompt": "hello",
+                    "ts": now,
+                    "resume_attempts": 0,
+                    "msg_cleaned": False,
+                }
+            ]),
+            encoding="utf-8",
+        )
+        os.environ["_CLAUDE_TG_RESTARTED"] = "1"
+        os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = "964804554"
+        os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = "1873763"
+
+        app = bot.build_app()
+        try:
+            with patch("claude_tg.bot_restart._RESTART_RESUME_DELAY_SECONDS", 0):
+                await app.post_init(bot._app)
+                if bot._restart_resume_task:
+                    await bot._restart_resume_task
+
+            # Stale main topic cleared, remapped to root DM without creating phantom task
+            assert bot.get_main_topic_id(964804554) is None
+            assert (964804554, 1873763) not in bot._tasks
+            assert len(main_chat.buffer) == 1
+            assert "[RESTART RESUME]" in main_chat.buffer[0]
+            # Duplicate "Restart complete" notice suppressed because remapped key matches
+            bot._app.bot.send_message.assert_not_awaited()
+            assert not bot._restart_resume_path.exists()
+        finally:
+            await bot._stop_background()
+            os.environ.pop("_CLAUDE_TG_RESTARTED", None)
+            os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", None)
+            os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
+
+        # If restart notice fails with BadRequest, _post_init must not crash
+        bot2 = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot2.config.trigger_port = 0
+        bot2._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                id=999,
+                username="test_bot",
+                has_topics_enabled=True,
+                allows_users_to_create_topics=True,
+            )
+        )
+        bot2._app.bot.send_message = AsyncMock(side_effect=BadRequest("Message thread not found"))
+        os.environ["_CLAUDE_TG_RESTARTED"] = "1"
+        os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = "964804554"
+        os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = "9999"
+        app2 = bot2.build_app()
+        try:
+            await app2.post_init(bot2._app)
+        finally:
+            await bot2._stop_background()
+            os.environ.pop("_CLAUDE_TG_RESTARTED", None)
+            os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", None)
+            os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
+
+        # If an earlier step in _post_init fails, restart_resume.json stays on disk
+        bot3 = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot3.config.trigger_port = 0
+        bot3._bg_status.cleanup_stale = AsyncMock(side_effect=RuntimeError("boom"))
+        bot3._restart_resume_path.parent.mkdir(parents=True, exist_ok=True)
+        bot3._restart_resume_path.write_text(
+            json.dumps([
+                {
+                    "chat_id": 964804554,
+                    "thread_id": 900000063,
+                    "stream_message_id": None,
+                    "ts": now,
+                    "resume_attempts": 0,
+                }
+            ]),
+            encoding="utf-8",
+        )
+        app3 = bot3.build_app()
+        try:
+            with pytest.raises(RuntimeError, match="boom"):
+                await app3.post_init(bot3._app)
+            assert bot3._restart_resume_path.exists()
+        finally:
+            await bot3._stop_background()
+
+    @pytest.mark.asyncio
+    async def test_restart_process_omits_thread_id_when_dm_topics_disabled(self, tmp_path, monkeypatch):
+        bot = _make_bot(tmp_path, chat_id=964804554, allowed="")
+        bot._has_topics_enabled = False
+        main_chat = bot._get_chat(964804554)
+        main_chat.thread_id = 1873763
+        monkeypatch.setenv("_CLAUDE_TG_RESTARTED_THREAD_ID", "1873763")
+        msg = SimpleNamespace(reply_text=AsyncMock())
+
+        with patch("os.execv", MagicMock()) as mock_execv:
+            await bot._restart_process(main_chat, bot._app.bot, msg)
+            mock_execv.assert_called_once()
+
+        assert "_CLAUDE_TG_RESTARTED_THREAD_ID" not in os.environ

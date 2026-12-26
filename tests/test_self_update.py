@@ -16,6 +16,7 @@ from claude_tg.self_update import (
     CommandResult,
     build_install_command,
     format_redacted,
+    is_installed_out_of_sync,
     is_repo_dir,
     read_pyproject_version,
     reinstall_package,
@@ -480,3 +481,67 @@ class TestCmdUpdate:
 
         msg2 = update2.message.reply_text.call_args[0][0]
         assert "already in progress" in msg2.lower()
+
+    def test_is_installed_out_of_sync_detects_file_and_version_drift(self, tmp_path):
+        repo = _make_fake_repo(tmp_path / "repo", version=__version__)
+        repo_pkg = repo / "src" / "claude_tg"
+        inst_pkg = tmp_path / "site-packages" / "claude_tg"
+        repo_pkg.mkdir(parents=True)
+        inst_pkg.mkdir(parents=True)
+        (repo_pkg / "tg_send.py").write_text("raise_on_topic_gone = True\n", encoding="utf-8")
+        (inst_pkg / "tg_send.py").write_text("raise_on_topic_gone = True\n", encoding="utf-8")
+
+        # Matching bytes & version -> in sync
+        assert not is_installed_out_of_sync(repo, installed_dir=inst_pkg, installed_version=__version__)
+        # Editable checkout (same dir) -> in sync when version matches
+        assert not is_installed_out_of_sync(repo, installed_dir=repo_pkg, installed_version=__version__)
+        # File drift -> out of sync
+        (inst_pkg / "tg_send.py").write_text("old\n", encoding="utf-8")
+        assert is_installed_out_of_sync(repo, installed_dir=inst_pkg, installed_version=__version__)
+        # Version drift -> out of sync even when editable
+        assert is_installed_out_of_sync(repo, installed_dir=repo_pkg, installed_version="0.0.1")
+
+    @pytest.mark.asyncio
+    async def test_update_reinstalls_when_head_unchanged_but_installed_out_of_sync(self, tmp_path, monkeypatch):
+        repo = _make_fake_repo(tmp_path / "repo", version=__version__)
+        bot = _make_bot(tmp_path, repo_dir=repo)
+        update = _make_update()
+        ctx = _make_context(bot)
+        for name in ("", "_CHAT_ID", "_THREAD_ID"):
+            monkeypatch.setenv(f"_CLAUDE_TG_RESTARTED{name}", "")
+        with (
+            patch("claude_tg.bot_commands.git_current_branch", AsyncMock(return_value="main")),
+            patch("claude_tg.bot_commands.git_rev_parse", AsyncMock(return_value=CommandResult(0, "57f1577\n", ""))),
+            patch("claude_tg.bot_commands.git_status_porcelain", AsyncMock(return_value=CommandResult(0, "", ""))),
+            patch("claude_tg.bot_commands.git_fetch_tags", AsyncMock(return_value=CommandResult(0, "", ""))),
+            patch("claude_tg.bot_commands.git_pull_ff_only", AsyncMock(return_value=CommandResult(0, "Already up to date.\n", ""))),
+            patch("claude_tg.bot_commands.is_installed_out_of_sync", return_value=True),
+            patch("claude_tg.bot_commands.reinstall_package", AsyncMock(return_value=(True, "uv tool install", ""))) as mock_reinstall,
+            patch("os.execv") as mock_execv,
+        ):
+            await bot.cmd_update(update, ctx)
+        mock_reinstall.assert_awaited_once_with(repo.resolve())
+        mock_execv.assert_called_once()
+        msg = update.message.reply_text.call_args[0][0]
+        assert "out of sync" in msg.lower()
+        assert "57f1577" in msg
+
+    @pytest.mark.asyncio
+    async def test_check_only_reports_out_of_sync_when_commits_match(self, tmp_path):
+        repo = _make_fake_repo(tmp_path / "repo", version=__version__)
+        bot = _make_bot(tmp_path, repo_dir=repo)
+        update = _make_update()
+        ctx = _make_context(bot, args=["check"])
+        with (
+            patch("claude_tg.bot_commands.git_current_branch", AsyncMock(return_value="main")),
+            patch("claude_tg.bot_commands.git_rev_parse", AsyncMock(return_value=CommandResult(0, "57f1577\n", ""))),
+            patch("claude_tg.bot_commands.git_status_porcelain", AsyncMock(return_value=CommandResult(0, "", ""))),
+            patch("claude_tg.bot_commands.git_fetch_tags", AsyncMock(return_value=CommandResult(0, "", ""))),
+            patch("claude_tg.bot_commands.is_installed_out_of_sync", return_value=True),
+            patch("claude_tg.bot_commands.git_pull_ff_only", AsyncMock()) as mock_pull,
+        ):
+            await bot.cmd_update(update, ctx)
+        mock_pull.assert_not_awaited()
+        msg = update.message.reply_text.call_args[0][0]
+        assert "out of sync" in msg.lower()
+        assert "/update" in msg

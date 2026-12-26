@@ -19,6 +19,7 @@ from .self_update import (
     git_pull_ff_only,
     git_rev_parse,
     git_status_porcelain,
+    is_installed_out_of_sync,
     read_pyproject_version,
     reinstall_package,
     resolve_repo_dir,
@@ -245,8 +246,9 @@ class CommandsMixin:
             logger.warning("Could not announce the restart: %r", e)
         os.environ["_CLAUDE_TG_RESTARTED"] = "1"
         os.environ["_CLAUDE_TG_RESTARTED_CHAT_ID"] = str(chat.chat_id)
-        if chat.thread_id:
-            os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = str(chat.thread_id)
+        restart_tid = None if (chat.is_main and self._has_topics_enabled is False) else chat.thread_id
+        if restart_tid:
+            os.environ["_CLAUDE_TG_RESTARTED_THREAD_ID"] = str(restart_tid)
         else:
             os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", None)
         os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
@@ -351,6 +353,12 @@ class CommandsMixin:
                 upstream_commit = upstream_res.stdout.strip()
                 dirty_note = "\n⚠️ Working tree has local changes." if dirty_output else ""
                 if upstream_commit == old_commit:
+                    if is_installed_out_of_sync(repo_dir):
+                        await update.message.reply_text(
+                            f"🆕 Installed package is out of sync with {branch} ({old_commit}).\n"
+                            f"Run /update to reinstall.{dirty_note}"
+                        )
+                        return
                     await update.message.reply_text(
                         f"✅ Already up to date (v{current_version}, {old_commit} on {branch}).{dirty_note}"
                     )
@@ -398,7 +406,8 @@ class CommandsMixin:
                 return
             new_commit = new_head_res.stdout.strip()
 
-            if new_commit == old_commit and not force:
+            out_of_sync = new_commit == old_commit and not force and is_installed_out_of_sync(repo_dir)
+            if new_commit == old_commit and not force and not out_of_sync:
                 await update.message.reply_text(
                     f"✅ Already up to date (v{current_version}, {old_commit} on {branch})."
                 )
@@ -422,7 +431,8 @@ class CommandsMixin:
                 header = f"🔄 Updated {version_label} ({old_commit}..{new_commit} on {branch})"
                 body = f"\n{changes}" if changes else ""
             else:
-                header = f"🔄 Reinstalled v{new_version} ({new_commit} on {branch}, forced)"
+                reason = "forced" if force else "installed package was out of sync"
+                header = f"🔄 Reinstalled v{new_version} ({new_commit} on {branch}, {reason})"
                 body = ""
 
             announcement = f"{header} via {method}.{body}\nRestarting bot..."

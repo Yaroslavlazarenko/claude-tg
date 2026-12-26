@@ -335,20 +335,35 @@ async def ask_user_with_buttons(
     # buttons are compact numbers so long labels stay fully readable. (fix 2026-06-28:
     # inline-button labels were cut to ~30 chars / 2-per-row → user couldn't read them.)
     from telegram import Bot
+    from telegram.error import BadRequest
     from .askq_ui import build_ask_text, build_ask_keyboard
+    from .tg_send import topic_gone
 
     text = build_ask_text(question, options, [], multi_select)
     keyboard = build_ask_keyboard(qid, options, [], multi_select)
 
     thread_kwargs = _thread_id_kwarg()
     bot = Bot(token=token)
-    async with bot:
-        await bot.send_message(
-            chat_id=int(chat_id),
-            text=text,
-            reply_markup=keyboard,
-            **thread_kwargs,
-        )
+    try:
+        async with bot:
+            try:
+                await bot.send_message(
+                    chat_id=int(chat_id),
+                    text=text,
+                    reply_markup=keyboard,
+                    **thread_kwargs,
+                )
+            except BadRequest as e:
+                if not (thread_kwargs and topic_gone(e)):
+                    raise
+                await bot.send_message(
+                    chat_id=int(chat_id),
+                    text=text,
+                    reply_markup=keyboard,
+                )
+    except Exception:
+        queue_file.unlink(missing_ok=True)
+        raise
 
     # Poll for answer
     elapsed = 0

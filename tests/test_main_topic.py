@@ -405,3 +405,22 @@ class TestMainTopicRecoveryAndRouting:
         assert bot._has_topics_enabled is False
         assert bot.get_main_topic_id(123456) is None
 
+    @pytest.mark.asyncio
+    async def test_send_main_message_retries_root_dm_for_explicit_stale_thread_when_topics_disabled(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=123456)
+        bot._has_topics_enabled = False
+        bot._app.bot.send_message = AsyncMock(
+            side_effect=[BadRequest("Message thread not found"), SimpleNamespace(message_id=202)]
+        )
+
+        msg = await bot._send_main_message(
+            bot._app.bot,
+            123456,
+            "✅ Restart complete.",
+            thread_id=1873763,
+        )
+        assert msg.message_id == 202
+        assert bot._app.bot.send_message.await_count == 2
+        assert bot._app.bot.send_message.call_args_list[0].kwargs["message_thread_id"] == 1873763
+        assert "message_thread_id" not in bot._app.bot.send_message.call_args_list[1].kwargs
+

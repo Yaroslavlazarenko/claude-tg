@@ -211,7 +211,18 @@ class TasksMixin:
         try:
             return await with_retry(_call, what=what, max_wait=max_wait)
         except Exception as e:
-            if not (chat_id > 0 and tid and tid == main_tid and topic_gone(e)):
+            if not (chat_id > 0 and tid and topic_gone(e)):
+                raise
+            if self._has_topics_enabled is False:
+                if main_tid == tid:
+                    self.set_main_topic_id(chat_id, None)
+                send_kwargs.pop("message_thread_id", None)
+                return await with_retry(
+                    _call,
+                    what=f"{what} (topics disabled)",
+                    max_wait=max_wait,
+                )
+            if tid != main_tid:
                 raise
             new_tid = await self._ensure_main_topic(
                 chat_id,

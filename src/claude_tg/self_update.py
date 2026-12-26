@@ -129,6 +129,40 @@ def read_pyproject_version(repo_dir: Path) -> str:
     return ""
 
 
+def _snapshot_package_files(pkg_dir: Path) -> dict[Path, bytes]:
+    """Read non-bytecode files inside a package directory, keyed by relative path."""
+    files: dict[Path, bytes] = {}
+    if not pkg_dir.is_dir():
+        return files
+    for path in sorted(pkg_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pkg_dir)
+        if "__pycache__" in rel.parts or path.suffix in {".pyc", ".pyo"}:
+            continue
+        files[rel] = path.read_bytes()
+    return files
+
+
+def is_installed_out_of_sync(
+    repo_dir: Path,
+    *,
+    installed_dir: Path | None = None,
+    installed_version: str | None = None,
+) -> bool:
+    """Return True if the installed claude_tg package differs from `repo_dir`."""
+    repo_ver = read_pyproject_version(repo_dir)
+    cur_ver = installed_version if installed_version is not None else get_installed_version()
+    if repo_ver and cur_ver and repo_ver != cur_ver:
+        return True
+
+    repo_src_dir = (repo_dir / "src" / "claude_tg").resolve()
+    inst_dir = (installed_dir or Path(__file__).resolve().parent).resolve()
+    if not repo_src_dir.is_dir() or not inst_dir.is_dir() or inst_dir == repo_src_dir:
+        return False
+    return _snapshot_package_files(repo_src_dir) != _snapshot_package_files(inst_dir)
+
+
 def _is_uv_tool_env(executable: str | None = None) -> bool:
     """Return True if `executable` appears to live inside a uv tools environment."""
     exe_str = executable or sys.executable

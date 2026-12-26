@@ -311,16 +311,25 @@ class RestartResumeMixin:
         )
         return "\n\n".join(parts)
 
-    async def _handle_restart_resume_on_init(self, app: Application) -> set[tuple[int, int | None]]:
-        """Read and immediately clear restart_resume.json, clean UI, and schedule resumes."""
-        raw_entries = self._read_restart_resume_entries()
-        # Immediately remove the state file so a crash during startup cannot loop.
-        self._restart_resume_path.unlink(missing_ok=True)
-        if not raw_entries:
-            return set()
+    def _resolve_resume_thread_id(
+        self,
+        cid: int,
+        tid: int | None,
+        cleared_main_tids: dict[int, int] | None = None,
+    ) -> int | None:
+        if cid > 0 and tid is not None and cleared_main_tids and cleared_main_tids.get(cid) == tid:
+            return None
+        return tid
 
+    def _filter_restart_resume_entries(
+        self,
+        raw_entries: list[dict],
+        *,
+        cleared_main_tids: dict[int, int] | None = None,
+        log: bool = True,
+    ) -> list[tuple[int, int | None, int, dict]]:
         now = time.time()
-        to_resume: list[tuple[_ChatSession, dict]] = []
+        valid: list[tuple[int, int | None, int, dict]] = []
         seen: set[tuple[int, int | None]] = set()
         for entry in raw_entries:
             if not isinstance(entry, dict):
@@ -331,66 +340,106 @@ class RestartResumeMixin:
                 ts = float(entry.get("ts") or 0.0)
                 attempts = int(entry.get("resume_attempts") or 0)
             except Exception:
-                logger.warning("Skipping invalid restart_resume entry: %r", entry)
+                if log:
+                    logger.warning("Skipping invalid restart_resume entry: %r", entry)
                 continue
+            tid = self._resolve_resume_thread_id(cid, tid, cleared_main_tids)
             if (cid, tid) in seen:
                 continue
             seen.add((cid, tid))
             if ts <= 0 or (now - ts) > _RESTART_RESUME_MAX_AGE_SECONDS:
-                logger.info(
-                    "Ignoring stale restart_resume entry for chat=%s thread=%s (age=%.0fs)",
-                    cid, tid, max(0.0, now - ts),
-                )
+                if log:
+                    logger.info(
+                        "Ignoring stale restart_resume entry for chat=%s thread=%s (age=%.0fs)",
+                        cid, tid, max(0.0, now - ts),
+                    )
                 continue
             if attempts >= _RESTART_RESUME_MAX_ATTEMPTS:
-                logger.warning(
-                    "Ignoring restart_resume entry for chat=%s thread=%s (resume_attempts=%d >= %d)",
-                    cid, tid, attempts, _RESTART_RESUME_MAX_ATTEMPTS,
-                )
+                if log:
+                    logger.warning(
+                        "Ignoring restart_resume entry for chat=%s thread=%s (resume_attempts=%d >= %d)",
+                        cid, tid, attempts, _RESTART_RESUME_MAX_ATTEMPTS,
+                    )
                 continue
+            valid.append((cid, tid, attempts, entry))
+        return valid
 
-            chat = self._get_chat(cid, thread_id=tid)
-            msg_id = entry.get("stream_message_id")
-            if isinstance(msg_id, int) and not isinstance(msg_id, bool) and not entry.get("msg_cleaned"):
-                activity = str(entry.get("last_tool_summary") or entry.get("current_activity") or "").strip()
-                base_text = str(entry.get("msg_text") or "").strip() or (f"🔧 {activity}" if activity else "")
-                await self._clear_cancel_and_mark_message(
-                    app.bot,
-                    cid,
-                    msg_id,
-                    "♻️ Interrupted by a restart",
-                    base_text=base_text,
-                    timeout=3.0,
-                )
-
-            if chat.runner.session_id:
-                chat.resume_attempts = attempts + 1
-                to_resume.append((chat, entry))
-            else:
-                logger.info(
-                    "Skipping auto-resume for chat=%s thread=%s (no saved session_id)",
-                    cid, tid,
-                )
-
-        if not to_resume:
+    def _planned_restart_resume_keys(self) -> set[tuple[int, int | None]]:
+        """Peek which (chat_id, thread_id) sessions will be resumed, without deleting state."""
+        raw_entries = self._read_restart_resume_entries()
+        if not raw_entries:
             return set()
+        cleared_main_tids = getattr(self, "_cleared_main_tids", None)
+        planned: set[tuple[int, int | None]] = set()
+        for cid, tid, _attempts, _entry in self._filter_restart_resume_entries(
+            raw_entries, cleared_main_tids=cleared_main_tids, log=False
+        ):
+            main_tid = self.get_main_topic_id(cid)
+            if tid is None or (main_tid is not None and tid == main_tid):
+                chat = self._chats.get(cid)
+            else:
+                chat = self._tasks.get((cid, tid))
+            if chat is not None and chat.runner.session_id:
+                planned.add((chat.chat_id, chat.thread_id))
+        return planned
 
-        async def _wake_all():
-            if _RESTART_RESUME_DELAY_SECONDS > 0:
-                await asyncio.sleep(_RESTART_RESUME_DELAY_SECONDS)
-            ctx = type("_Ctx", (), {"bot": app.bot})()
-            for chat, entry in to_resume:
-                trigger_text = self._format_restart_resume_trigger(entry)
-                trigger_id = uuid.uuid4().hex[:12]
-                self.conversation_log.log_trigger(
-                    trigger_text,
-                    source="restart_resume",
-                    trigger_id=trigger_id,
-                    chat_id=chat.chat_id,
-                )
-                chat.buffer.append(trigger_text)
-                chat.buffer_triggers.append(trigger_id)
-                await self._schedule_debounce(ctx, chat)
+    async def _handle_restart_resume_on_init(self, app: Application) -> set[tuple[int, int | None]]:
+        """Read and clear restart_resume.json, clean UI, and schedule resumes."""
+        raw_entries = self._read_restart_resume_entries()
+        cleared_main_tids = getattr(self, "_cleared_main_tids", None)
+        to_resume: list[tuple[_ChatSession, dict]] = []
+        try:
+            if not raw_entries:
+                return set()
 
-        self._restart_resume_task = self._start_background(_wake_all(), "restart-resume")
-        return {(c.chat_id, c.thread_id) for c, _ in to_resume}
+            for cid, tid, attempts, entry in self._filter_restart_resume_entries(
+                raw_entries, cleared_main_tids=cleared_main_tids, log=True
+            ):
+                chat = self._get_chat(cid, thread_id=tid)
+                msg_id = entry.get("stream_message_id")
+                if isinstance(msg_id, int) and not isinstance(msg_id, bool) and not entry.get("msg_cleaned"):
+                    activity = str(entry.get("last_tool_summary") or entry.get("current_activity") or "").strip()
+                    base_text = str(entry.get("msg_text") or "").strip() or (f"🔧 {activity}" if activity else "")
+                    await self._clear_cancel_and_mark_message(
+                        app.bot,
+                        cid,
+                        msg_id,
+                        "♻️ Interrupted by a restart",
+                        base_text=base_text,
+                        timeout=3.0,
+                    )
+
+                if chat.runner.session_id:
+                    chat.resume_attempts = attempts + 1
+                    to_resume.append((chat, entry))
+                else:
+                    logger.info(
+                        "Skipping auto-resume for chat=%s thread=%s (no saved session_id)",
+                        cid, tid,
+                    )
+
+            if not to_resume:
+                return set()
+
+            async def _wake_all():
+                if _RESTART_RESUME_DELAY_SECONDS > 0:
+                    await asyncio.sleep(_RESTART_RESUME_DELAY_SECONDS)
+                ctx = type("_Ctx", (), {"bot": app.bot})()
+                for chat, entry in to_resume:
+                    trigger_text = self._format_restart_resume_trigger(entry)
+                    trigger_id = uuid.uuid4().hex[:12]
+                    self.conversation_log.log_trigger(
+                        trigger_text,
+                        source="restart_resume",
+                        trigger_id=trigger_id,
+                        chat_id=chat.chat_id,
+                    )
+                    chat.buffer.append(trigger_text)
+                    chat.buffer_triggers.append(trigger_id)
+                    await self._schedule_debounce(ctx, chat)
+
+            self._restart_resume_task = self._start_background(_wake_all(), "restart-resume")
+            return {(c.chat_id, c.thread_id) for c, _ in to_resume}
+        finally:
+            # Clear state once startup reaches resume scheduling so a resumed turn cannot loop.
+            self._restart_resume_path.unlink(missing_ok=True)

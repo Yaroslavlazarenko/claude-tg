@@ -105,6 +105,7 @@ class ClaudeTelegramBot(
         self._bot_id: int | None = None
         self._has_topics_enabled: bool | None = None
         self._allows_users_to_create_topics: bool | None = None
+        self._cleared_main_tids: dict[int, int] = {}
 
         self._chats: dict[int, _ChatSession] = {}
         self._tasks: dict[tuple[int, int], _ChatSession] = {}
@@ -510,14 +511,18 @@ class ClaudeTelegramBot(
         async def _post_init(app: Application):
             self._app = app
             await self._refresh_bot_topic_info(app.bot, force=True)
+            self._cleared_main_tids = {}
             if self._has_topics_enabled is True:
                 for cid in self.config.get_allowed_chat_ids():
                     if cid > 0:
                         await self._ensure_main_topic(cid, bot=app.bot)
             elif self._has_topics_enabled is False:
                 for cid in self.config.get_allowed_chat_ids():
-                    if cid > 0 and self.get_main_topic_id(cid) is not None:
-                        self.set_main_topic_id(cid, None)
+                    if cid > 0:
+                        stale_tid = self.get_main_topic_id(cid)
+                        if stale_tid is not None:
+                            self.set_main_topic_id(cid, None)
+                            self._cleared_main_tids[cid] = stale_tid
             # Register bot commands menu
             commands = [
                 ("clear", "New session"),
@@ -553,20 +558,30 @@ class ClaudeTelegramBot(
                 BotCommandScopeAllChatAdministrators(),
             ):
                 await app.bot.set_my_commands(bot_commands, scope=scope)
-            resumed_keys = await self._handle_restart_resume_on_init(app)
+            planned_resumes = self._planned_restart_resume_keys()
             if os.environ.pop("_CLAUDE_TG_RESTARTED", None):
                 restart_cid = int(os.environ.pop("_CLAUDE_TG_RESTARTED_CHAT_ID", "0") or self.config.chat_id)
                 restart_tid = normalize_thread_id(int(os.environ.pop("_CLAUDE_TG_RESTARTED_THREAD_ID", "0") or 0))
+                if restart_cid > 0 and restart_tid is not None and restart_tid == self._cleared_main_tids.get(restart_cid):
+                    restart_tid = None
                 if restart_tid is None:
                     restart_tid = self.get_main_topic_id(restart_cid)
-                if (restart_cid, restart_tid) not in resumed_keys:
-                    await self._send_main_message(
-                        app.bot,
-                        restart_cid,
-                        "✅ Restart complete.",
-                        thread_id=restart_tid,
-                        what="restart complete notice",
-                    )
+                if (restart_cid, restart_tid) not in planned_resumes:
+                    try:
+                        await self._send_main_message(
+                            app.bot,
+                            restart_cid,
+                            "✅ Restart complete.",
+                            thread_id=restart_tid,
+                            what="restart complete notice",
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to send restart complete notice to chat=%s thread=%s: %s",
+                            restart_cid,
+                            restart_tid,
+                            self._redact(str(e)),
+                        )
             if trigger_port:
                 await self._start_trigger_server(trigger_port)
             self._orphan_watcher = self._start_background(self._watch_orphan_turns(), "orphan-turns")
@@ -582,6 +597,8 @@ class ClaudeTelegramBot(
             for sig in (signal.SIGINT, signal.SIGTERM):
                 with contextlib.suppress(NotImplementedError, RuntimeError):  # Windows, or not the main thread
                     asyncio.get_running_loop().add_signal_handler(sig, self._on_stop_signal, app)
+            # Consume restart_resume.json only after startup succeeds so an init failure cannot drop it.
+            await self._handle_restart_resume_on_init(app)
 
         async def _post_stop(app: Application):
             await self._end_sessions(bot=app.bot)  # Telegram can still be reached here

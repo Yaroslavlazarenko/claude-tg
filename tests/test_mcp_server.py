@@ -196,6 +196,41 @@ class TestThreadIdAndChatIdPropagation:
         assert "timeout" in res.lower()
         assert mock_bot.send_message.call_args.kwargs["message_thread_id"] == 88
 
+    def test_ask_user_with_buttons_falls_back_on_topic_gone_and_cleans_queue_on_error(self, tmp_path):
+        from telegram.error import BadRequest
+        from claude_tg.mcp_server import ask_user_with_buttons
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(side_effect=[BadRequest("Message thread not found"), MagicMock()])
+        mock_bot.__aenter__ = AsyncMock(return_value=mock_bot)
+        mock_bot.__aexit__ = AsyncMock(return_value=False)
+
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "964804554",
+            "TELEGRAM_THREAD_ID": "1873763",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot):
+            res = asyncio.run(ask_user_with_buttons("Pick one", ["A", "B"], timeout=0))
+
+        assert "timeout" in res.lower()
+        assert mock_bot.send_message.await_count == 2
+        assert "message_thread_id" not in mock_bot.send_message.call_args_list[1].kwargs
+
+        # Non-recoverable send failure removes the orphaned queue file
+        mock_bot_fail = MagicMock()
+        mock_bot_fail.send_message = AsyncMock(side_effect=BadRequest("Chat not found"))
+        mock_bot_fail.__aenter__ = AsyncMock(return_value=mock_bot_fail)
+        mock_bot_fail.__aexit__ = AsyncMock(return_value=False)
+        with patch.dict(os.environ, env, clear=False), \
+             patch("telegram.Bot", return_value=mock_bot_fail):
+            with pytest.raises(BadRequest, match="Chat not found"):
+                asyncio.run(ask_user_with_buttons("Pick one", ["A", "B"], timeout=0))
+
+        assert list((tmp_path / "data" / "asking_queue").glob("*.json")) == []
+
     def test_task_api_tools_include_chat_id(self):
         from claude_tg.mcp_server import close_task, get_task_status, message_task, set_task_status
 
