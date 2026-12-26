@@ -308,3 +308,100 @@ class TestMainTopicRecoveryAndRouting:
         fake_bot.send_message.assert_awaited_once_with(
             123456, "✅ Restart complete.", message_thread_id=42
         )
+
+    @pytest.mark.asyncio
+    async def test_ensure_main_topic_clears_stale_id_when_topics_disabled(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=123456)
+        bot.set_main_topic_id(123456, 42)
+        bot._has_topics_enabled = False
+
+        tid = await bot._ensure_main_topic(123456, bot=bot._app.bot)
+        assert tid is None
+        assert bot.get_main_topic_id(123456) is None
+        assert bot._chats[123456].thread_id is None
+        assert "TELEGRAM_THREAD_ID" not in bot._chats[123456].runner.env_overrides
+
+    @pytest.mark.asyncio
+    async def test_send_main_message_clears_stale_topic_and_retries_without_thread_when_not_a_forum(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=123456)
+        bot.set_main_topic_id(123456, 42)
+        bot._app.bot.send_message = AsyncMock(
+            side_effect=[BadRequest("Message thread not found"), SimpleNamespace(message_id=101)]
+        )
+        bot._app.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("The chat is not a forum"))
+
+        msg = await bot._send_main_message(bot._app.bot, 123456, "hi")
+        assert msg.message_id == 101
+        assert bot._has_topics_enabled is False
+        assert bot.get_main_topic_id(123456) is None
+        assert "message_thread_id" not in bot._app.bot.send_message.call_args_list[1].kwargs
+
+    @pytest.mark.asyncio
+    async def test_stream_clears_thread_and_skips_deleted_topic_note_when_topics_disabled(self, tmp_path):
+        tg_bot = MagicMock()
+        tg_bot.do_api_request = AsyncMock(side_effect=BadRequest("Message thread not found"))
+        recreate = AsyncMock(return_value=0)
+
+        stream = TelegramStream(
+            bot=tg_bot,
+            chat_id=123456,
+            message_thread_id=42,
+            on_topic_gone=recreate,
+        )
+        stream.draft_mode = True
+        await stream._show()
+
+        recreate.assert_awaited_once_with(42)
+        assert stream.message_thread_id is None
+
+    @pytest.mark.asyncio
+    async def test_send_final_switches_to_root_dm_without_deleted_topic_note(self, tmp_path):
+        sent_calls = []
+
+        async def _fake_do_api_request(method, api_kwargs=None):
+            sent_calls.append(dict(api_kwargs or {}))
+            if api_kwargs and api_kwargs.get("message_thread_id") == 42:
+                raise BadRequest("Message thread not found")
+            return {"message_id": 55}
+
+        tg_bot = MagicMock()
+        tg_bot.do_api_request = AsyncMock(side_effect=_fake_do_api_request)
+        recreate = AsyncMock(return_value=0)
+
+        stream = TelegramStream(
+            bot=tg_bot,
+            chat_id=123456,
+            message_thread_id=42,
+            on_topic_gone=recreate,
+        )
+        await stream._send_final("Hello world", None)
+
+        recreate.assert_awaited_once_with(42)
+        assert stream.message_thread_id is None
+        assert "message_thread_id" not in sent_calls[-1]
+        assert "deleted topic" not in sent_calls[-1]["rich_message"]["markdown"].lower()
+
+    @pytest.mark.asyncio
+    async def test_post_init_clears_stale_main_topic_when_topics_disabled(self, tmp_path):
+        bot = _make_bot(tmp_path, chat_id=123456)
+        bot.set_main_topic_id(123456, 42)
+        bot._app.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(
+                id=999,
+                username="test_claude_bot",
+                has_topics_enabled=False,
+                allows_users_to_create_topics=False,
+            )
+        )
+        app = bot.build_app()
+        fake_bot = bot._app.bot
+        fake_bot.set_my_commands = AsyncMock()
+        app.bot_data.clear()
+        bot._handle_restart_resume_on_init = AsyncMock(return_value=set())
+        bot._bg_status.cleanup_stale = AsyncMock()
+        bot._start_background = lambda coro, name: (coro.close(), MagicMock())[1]
+
+        await app.post_init(SimpleNamespace(bot=fake_bot))
+        assert bot._has_topics_enabled is False
+        assert bot.get_main_topic_id(123456) is None
+

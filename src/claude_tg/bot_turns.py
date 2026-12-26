@@ -369,12 +369,15 @@ class TurnsMixin:
         on_topic_gone = None
         if cid > 0 and main_tid is not None and tid == main_tid:
             async def _recreate_main(failed_tid: int | None) -> int | None:
-                return await self._ensure_main_topic(
+                new_tid = await self._ensure_main_topic(
                     cid,
                     bot=getattr(context, "bot", None),
                     force_recreate=True,
                     failed_thread_id=failed_tid,
                 )
+                if new_tid is None and self._has_topics_enabled is False:
+                    return 0  # topics were turned off: switch stream to root DM without deleted-topic warning
+                return new_tid
             on_topic_gone = _recreate_main
         return TelegramStream(
             bot=context.bot,

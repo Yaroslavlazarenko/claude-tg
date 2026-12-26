@@ -52,6 +52,11 @@ def topic_gone(error: Exception) -> bool:
     return _rejected_with(error, "thread not found", "topic_deleted", "topic_id_invalid")
 
 
+def not_a_forum(error: Exception) -> bool:
+    """Forum / topic mode is disabled for this chat or bot."""
+    return _rejected_with(error, "not a forum")
+
+
 def not_modified(error: Exception) -> bool:
     """The message already looks like this."""
     return _rejected_with(error, "message is not modified")
@@ -183,13 +188,15 @@ async def send_markdown(
     plain: bool = False,
     rich: bool | None = None,
     max_wait: float = 60.0,
+    raise_on_topic_gone: bool = False,
 ) -> None:
     """Persist a finished markdown message: rich, then HTML, then plain text in as many parts as needed.
 
     With `plain`, the text is not markdown and is sent as it is, also in parts if it is long.
     Flood control and network trouble are waited out for up to `max_wait` seconds per call, then
     raised. If the first parts of a long plain text are in the chat already, the error has the rest,
-    which is plain text, in its `unsent` attribute. If the topic was deleted, the message goes to the chat itself.
+    which is plain text, in its `unsent` attribute. If the topic was deleted, the message goes to the
+    chat itself unless `raise_on_topic_gone` is True.
     """
     rich = RICH_ENABLED if rich is None else rich
     extra = {"message_thread_id": thread_id} if thread_id else {}
@@ -197,6 +204,8 @@ async def send_markdown(
         await _send_any_format(bot, chat_id, text, extra, rich=rich, plain=plain, max_wait=max_wait)
     except BadRequest as e:
         if not (thread_id and topic_gone(e)):
+            raise
+        if raise_on_topic_gone:
             raise
         logger.warning("Topic %s of chat %s is gone, sending to the chat itself", thread_id, chat_id)
         rest = getattr(e, "unsent", None)

@@ -23,7 +23,7 @@ from .session import (
     _topic_link,
 )
 from .subagent_stream import SubagentStreamer
-from .tg_send import topic_gone, with_retry
+from .tg_send import not_a_forum, topic_gone, with_retry
 from .turn_streams import _HeadlessStream
 
 logger = logging.getLogger(__name__)
@@ -143,6 +143,10 @@ class TasksMixin:
         if cid <= 0:
             return None
         tg_bot = bot or (self._app.bot if self._app else None)
+        if self._has_topics_enabled is False:
+            if self.get_main_topic_id(cid) is not None:
+                self.set_main_topic_id(cid, None)
+            return None
         if self._has_topics_enabled is not True:
             return self.get_main_topic_id(cid)
         if not tg_bot or not hasattr(tg_bot, "create_forum_topic"):
@@ -163,6 +167,17 @@ class TasksMixin:
                 topic = await tg_bot.create_forum_topic(chat_id=cid, name=MAIN_TOPIC_NAME)
                 new_tid = int(topic.message_thread_id)
             except Exception as e:
+                if not_a_forum(e):
+                    self._has_topics_enabled = False
+                    if current is not None:
+                        self.set_main_topic_id(cid, None)
+                    logger.info(
+                        "Topics disabled for chat_id=%s (%s); cleared main_topic_id=%s",
+                        cid,
+                        e,
+                        current,
+                    )
+                    return None
                 logger.warning("Failed to create main forum topic for chat_id=%s: %s", cid, e)
                 return current
             saved_tid = self.set_main_topic_id(cid, new_tid)
@@ -204,6 +219,13 @@ class TasksMixin:
                 force_recreate=True,
                 failed_thread_id=tid,
             )
+            if self._has_topics_enabled is False and new_tid is None:
+                send_kwargs.pop("message_thread_id", None)
+                return await with_retry(
+                    _call,
+                    what=f"{what} (topics disabled)",
+                    max_wait=max_wait,
+                )
             if not new_tid or new_tid == tid:
                 raise
             send_kwargs["message_thread_id"] = new_tid
@@ -561,6 +583,10 @@ class TasksMixin:
                     )
                     if isinstance(e, Forbidden):
                         self._topics_forbidden |= {target_cid}
+                    elif target_cid > 0 and not_a_forum(e):
+                        self._has_topics_enabled = False
+                        if self.get_main_topic_id(target_cid) is not None:
+                            self.set_main_topic_id(target_cid, None)
                 except (TelegramError, TimeoutError, OSError) as e:
                     fallback_reason = f"topic_create_failed: {str(e)[:180]}"
                     logger.warning(

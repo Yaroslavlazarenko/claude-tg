@@ -514,6 +514,10 @@ class ClaudeTelegramBot(
                 for cid in self.config.get_allowed_chat_ids():
                     if cid > 0:
                         await self._ensure_main_topic(cid, bot=app.bot)
+            elif self._has_topics_enabled is False:
+                for cid in self.config.get_allowed_chat_ids():
+                    if cid > 0 and self.get_main_topic_id(cid) is not None:
+                        self.set_main_topic_id(cid, None)
             # Register bot commands menu
             commands = [
                 ("clear", "New session"),

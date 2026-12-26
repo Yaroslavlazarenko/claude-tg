@@ -7,7 +7,7 @@ import random
 from collections import deque
 
 from telegram import InlineKeyboardMarkup, Message
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, RetryAfter
 
 from .message_chain import THINKING, THINKING_TAG, MessageChain, normalize_tool_mode
 from .outbox import Outbox, QueuedMessage
@@ -300,8 +300,8 @@ class TelegramStream:
                 except Exception as rec_err:
                     logger.warning("Failed to recreate deleted topic %s: %s", self.message_thread_id, rec_err)
                     new_tid = None
-                if new_tid and new_tid != self.message_thread_id:
-                    self.message_thread_id = new_tid
+                if new_tid is not None and new_tid != self.message_thread_id:
+                    self.message_thread_id = new_tid or None
                     self._current_msg = None
                     self._dirty = True
                     self._failures = 0
@@ -387,9 +387,39 @@ class TelegramStream:
                 logger.warning("Final edit failed in chat %s, sending a new message: %s", self.chat_id, e)
                 if is_temporary(e):
                     max_wait = 0.0  # it has been waited out already
-        await send_markdown(
-            self.bot, self.chat_id, text, thread_id=self.message_thread_id, rich=RICH_ENABLED, max_wait=max_wait
-        )
+        if self._on_topic_gone is not None and self.message_thread_id is not None:
+            try:
+                await send_markdown(
+                    self.bot,
+                    self.chat_id,
+                    text,
+                    thread_id=self.message_thread_id,
+                    rich=RICH_ENABLED,
+                    max_wait=max_wait,
+                    raise_on_topic_gone=True,
+                )
+            except BadRequest as e:
+                if not topic_gone(e):
+                    raise
+                try:
+                    new_tid = await self._on_topic_gone(self.message_thread_id)
+                except Exception as rec_err:
+                    logger.warning("Failed to resolve gone main topic %s: %s", self.message_thread_id, rec_err)
+                    new_tid = None
+                if new_tid is not None and new_tid != self.message_thread_id:
+                    self.message_thread_id = new_tid or None
+                await send_markdown(
+                    self.bot,
+                    self.chat_id,
+                    text,
+                    thread_id=self.message_thread_id,
+                    rich=RICH_ENABLED,
+                    max_wait=max_wait,
+                )
+        else:
+            await send_markdown(
+                self.bot, self.chat_id, text, thread_id=self.message_thread_id, rich=RICH_ENABLED, max_wait=max_wait
+            )
         if live is not None:
             await self._delete(live)
 
