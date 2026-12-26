@@ -24,7 +24,7 @@ from claude_tg.self_update import (
 )
 
 
-def _make_fake_repo(path: Path, version: str = "0.10.6") -> Path:
+def _make_fake_repo(path: Path, version: str = __version__) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     (path / ".git").mkdir(exist_ok=True)
     (path / "pyproject.toml").write_text(
@@ -288,6 +288,7 @@ class TestCmdUpdate:
             patch("claude_tg.bot_commands.git_status_porcelain", AsyncMock(return_value=CommandResult(0, "", ""))),
             patch("claude_tg.bot_commands.git_fetch_tags", AsyncMock(return_value=CommandResult(0, "", ""))),
             patch("claude_tg.bot_commands.git_pull_ff_only", AsyncMock(return_value=CommandResult(0, "Already up to date.\n", ""))),
+            patch("claude_tg.bot_commands.is_installed_out_of_sync", return_value=False),
             patch("claude_tg.bot_commands.reinstall_package", AsyncMock()) as mock_reinstall,
             patch("os.execv") as mock_execv,
         ):
