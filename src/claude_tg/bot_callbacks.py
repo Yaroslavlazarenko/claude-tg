@@ -50,6 +50,49 @@ class CallbacksMixin:
                     return task
         return self._get_chat(chat_id, thread_id=_extract_thread_id(message, chat_id))
 
+    async def handle_demote_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle the yes/no buttons of the "move this turn to the background?" prompt."""
+        query = update.callback_query
+        chat_id = _query_chat_id(query)
+        if not self.config.is_chat_allowed(query.from_user.id) and not self.config.is_chat_allowed(chat_id):
+            await _answer(query)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) != 3:
+            await _answer(query, "❌")
+            return
+        _, token, action = parts
+        chat = self._chat_for_query(query, chat_id)
+        prompt = getattr(chat, "demote_prompt", None) or {}
+        turn = prompt.get("turn")
+        if turn is None or prompt.get("token") != token:
+            await _answer(query, "⏰ Expired")
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return
+        chat.demote_prompt = None
+        if turn.finished or not chat.runner.is_processing:
+            await _answer(query, "✅ Already done")
+            try:
+                await query.edit_message_text("✅ The turn finished in the chat.")
+            except Exception:
+                pass
+            return
+        if action == "yes":
+            turn.demote_choice = "background"
+            await _answer(query, "➡️ Moving to the background")
+            text = "➡️ Moving this to a background task…"
+        else:
+            turn.demote_choice = "stay"
+            await _answer(query, "👍 Staying here")
+            text = "👍 Continuing in this chat."
+        try:
+            await query.edit_message_text(text)
+        except Exception:
+            pass
+
     async def handle_cancel_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
         await _answer(query)

@@ -83,6 +83,9 @@ class Config:
         self.auto_task_seconds: float = float(raw_auto_task) if raw_auto_task else 90.0
         if self.auto_task_seconds < 0:
             self.auto_task_seconds = 0.0
+        raw_auto_confirm = (os.environ.get("CLAUDE_TG_AUTO_TASK_CONFIRM") or "").strip().lower()
+        # Ask first (buttons) instead of moving a long turn to the background on its own.
+        self.auto_task_confirm: bool = raw_auto_confirm not in ("0", "false", "no", "off")
 
     @cached_property
     def api_token(self) -> str:

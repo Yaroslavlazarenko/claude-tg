@@ -663,6 +663,9 @@ class ClaudeTelegramBot(
             CallbackQueryHandler(self._handle_asking_callback, pattern=r"^askq:")
         )
         app.add_handler(
+            CallbackQueryHandler(self.handle_demote_callback, pattern=r"^demote:")
+        )
+        app.add_handler(
             CallbackQueryHandler(self.handle_cancel_callback, pattern=r"^claude_cancel(:\d+)?$")
         )
         app.add_handler(

@@ -59,6 +59,7 @@ def _make_bot(
     allowed: str = "-1005641124418",
     auto_task_seconds: float = 0.08,
     has_topics: bool | None = True,
+    auto_task_confirm: bool = False,
 ):
     env = {
         "TELEGRAM_BOT_TOKEN": "123:abc",
@@ -66,6 +67,7 @@ def _make_bot(
         "TELEGRAM_ALLOWED_CHAT_IDS": allowed,
         "CLAUDE_WORK_DIR": str(tmp_path),
         "CLAUDE_TG_AUTO_TASK_SECONDS": str(auto_task_seconds),
+        "CLAUDE_TG_AUTO_TASK_CONFIRM": "1" if auto_task_confirm else "0",
     }
     with patch.dict(os.environ, env, clear=False):
         cfg = Config()
@@ -124,6 +126,22 @@ class TestAutoTaskConfig:
 
         with patch.dict(os.environ, {**base, "CLAUDE_TG_AUTO_TASK_SECONDS": "-5"}, clear=True):
             assert Config().auto_task_seconds == 0.0
+
+    def test_auto_task_confirm_asks_by_default(self, tmp_path):
+        base = {
+            "TELEGRAM_BOT_TOKEN": "t",
+            "TELEGRAM_CHAT_ID": "1",
+            "CLAUDE_WORK_DIR": str(tmp_path),
+        }
+        with patch.dict(os.environ, base, clear=True):
+            assert Config().auto_task_confirm is True
+
+        with patch.dict(os.environ, {**base, "CLAUDE_TG_AUTO_TASK_CONFIRM": "1"}, clear=True):
+            assert Config().auto_task_confirm is True
+
+        for off in ("0", "false", "no", "off"):
+            with patch.dict(os.environ, {**base, "CLAUDE_TG_AUTO_TASK_CONFIRM": off}, clear=True):
+                assert Config().auto_task_confirm is False
 
 
 class TestAutoTaskDemotionTopicMode:
@@ -507,3 +525,155 @@ class TestAutoTaskGuardsAndRaces:
 
         runner.push(RunnerEvent(type=EventType.RESULT, text="Ok"))
         await turn_task
+
+
+def _button_query(chat_id: int, token: str, action: str):
+    """A fake inline-button press on the 'move to the background?' prompt."""
+    query = SimpleNamespace(
+        data=f"demote:{token}:{action}",
+        message=SimpleNamespace(chat_id=chat_id, message_thread_id=None),
+        from_user=SimpleNamespace(id=chat_id),
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    return query, SimpleNamespace(callback_query=query)
+
+
+class TestAutoTaskConfirm:
+    @pytest.mark.asyncio
+    async def test_long_turn_asks_and_stays_in_chat_when_declined(self, tmp_path):
+        bot, ctx = _make_bot(
+            tmp_path,
+            chat_id=-1005641124418,
+            allowed="",
+            auto_task_seconds=0.05,
+            auto_task_confirm=True,
+        )
+        chat = bot._get_chat(-1005641124418)
+        chat.debounce_timeout = 0.01
+        runner = ScriptedRunner(tmp_path, session_state_path=chat.runner.session_state_path)
+        chat.runner = runner
+
+        chat.buffer.append("Heavy refactor of the whole repository")
+        turn_task = asyncio.create_task(bot._process_buffer(ctx, chat))
+        await _until(lambda: len(runner.prompts) == 1)
+        runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text="Working on it..."))
+
+        # The threshold is reached: the bot asks instead of demoting
+        await _until(lambda: chat.demote_prompt is not None)
+        prompt = chat.demote_prompt
+        assert chat.demoted is False
+        assert bot._tasks == {}
+
+        markups = [call.kwargs.get("reply_markup") for call in ctx.bot.send_message.call_args_list]
+        assert any(
+            markup is not None
+            and any(
+                str(btn.callback_data).startswith("demote:")
+                for row in markup.inline_keyboard
+                for btn in row
+            )
+            for markup in markups
+        ), "no inline buttons were offered"
+
+        # Still running in the chat after several more check intervals
+        await asyncio.sleep(0.2)
+        assert bot._tasks == {}
+        assert chat.demoted is False
+
+        # "No, keep here" — the turn keeps running in the chat
+        query, update = _button_query(-1005641124418, prompt["token"], "no")
+        await bot.handle_demote_callback(update, ctx)
+        await asyncio.sleep(0.2)
+        assert bot._tasks == {}
+        assert chat.demoted is False
+        assert chat.demote_prompt is None
+        query.edit_message_text.assert_awaited()
+
+        runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text=" Done."))
+        runner.push(RunnerEvent(type=EventType.RESULT, text="Working on it... Done."))
+        await turn_task
+        assert chat.last_reply == "Working on it... Done."
+
+    @pytest.mark.asyncio
+    async def test_unanswered_prompt_loses_its_buttons_when_the_turn_ends(self, tmp_path):
+        bot, ctx = _make_bot(
+            tmp_path,
+            chat_id=-1005641124418,
+            allowed="",
+            auto_task_seconds=0.05,
+            auto_task_confirm=True,
+        )
+        chat = bot._get_chat(-1005641124418)
+        chat.debounce_timeout = 0.01
+        runner = ScriptedRunner(tmp_path, session_state_path=chat.runner.session_state_path)
+        chat.runner = runner
+
+        chat.buffer.append("Long question")
+        turn_task = asyncio.create_task(bot._process_buffer(ctx, chat))
+        await _until(lambda: len(runner.prompts) == 1)
+        runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text="Thinking..."))
+        await _until(lambda: chat.demote_prompt is not None)
+
+        runner.push(RunnerEvent(type=EventType.RESULT, text="Here you go."))
+        await turn_task
+        assert chat.demoted is False
+        assert chat.demote_prompt is None
+        ctx.bot.edit_message_reply_markup.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_moving_to_background_happens_only_after_the_user_accepts(self, tmp_path):
+        bot, ctx = _make_bot(
+            tmp_path,
+            chat_id=-1005641124418,
+            allowed="",
+            auto_task_seconds=0.05,
+            auto_task_confirm=True,
+        )
+        chat = bot._get_chat(-1005641124418)
+        chat.debounce_timeout = 0.3
+        runner = ScriptedRunner(tmp_path, session_state_path=chat.runner.session_state_path)
+        chat.runner = runner
+
+        chat.buffer.append("Analyze the entire codebase and fix all warnings")
+        turn_task = asyncio.create_task(bot._process_buffer(ctx, chat))
+        await _until(lambda: len(runner.prompts) == 1)
+        runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text="Scanning files..."))
+        await _until(lambda: chat.demote_prompt is not None)
+        prompt = chat.demote_prompt
+        assert bot._tasks == {}
+
+        # "Yes, to background" — only now is the turn moved
+        query, update = _button_query(-1005641124418, prompt["token"], "yes")
+        await bot.handle_demote_callback(update, ctx)
+        assert query.edit_message_text.await_count == 1
+        await _until(lambda: bot._find_task(77, chat_id=-1005641124418) is not None)
+
+        task = bot._find_task(77, chat_id=-1005641124418)
+        fresh_general = bot._chats[-1005641124418]
+        assert task is chat
+        assert task.demoted is True
+        assert task.is_task is True
+        assert fresh_general is not chat
+        assert chat.demote_prompt is None
+
+        # The fresh General gets the handoff; let it answer without a real CLI
+        fresh_runner = ScriptedRunner(
+            tmp_path, session_state_path=fresh_general.runner.session_state_path
+        )
+        fresh_general.runner = fresh_runner
+        await _until(lambda: len(fresh_runner.prompts) == 1)
+        assert "[AUTO-TASK HANDOFF]" in fresh_runner.prompts[0]
+        fresh_runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text="Moved to the background."))
+        fresh_runner.push(RunnerEvent(type=EventType.RESULT, text="Moved to the background."))
+        await _until(lambda: not fresh_runner.is_processing)
+
+        runner.push(RunnerEvent(type=EventType.TEXT_DELTA, text=" All warnings fixed."))
+        runner.push(RunnerEvent(type=EventType.RESULT, text="Scanning files... All warnings fixed."))
+        await turn_task
+        assert "All warnings fixed." in task.last_reply
+
+        if fresh_general.debounce_task and not fresh_general.debounce_task.done():
+            fresh_general.debounce_task.cancel()
+            await asyncio.gather(fresh_general.debounce_task, return_exceptions=True)

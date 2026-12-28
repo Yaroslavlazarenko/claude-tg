@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Yaroslavlazarenko/claude-tg/actions/workflows/tests.yml"><img src="https://github.com/Yaroslavlazarenko/claude-tg/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
-  <a href="https://github.com/Yaroslavlazarenko/claude-tg/tags"><img src="https://img.shields.io/badge/version-0.10.7-0ea5e9" alt="Version 0.10.7"></a>
+  <a href="https://github.com/Yaroslavlazarenko/claude-tg/tags"><img src="https://img.shields.io/badge/version-0.10.8-0ea5e9" alt="Version 0.10.8"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
   <a href="https://core.telegram.org/bots/api"><img src="https://img.shields.io/badge/Telegram%20Bot%20API-21.0%2B%20%7C%2010.3--10.4-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot API"></a>
 </p>
@@ -42,7 +42,7 @@ Most Telegram bridges spawn a **fresh CLI process per message** and scrape stdou
 ### Forum Topics & Parallel Tasks (Duet Mode)
 - **Isolated topic sessions** — add the bot to a supergroup with Topics enabled (`can_manage_topics` admin permission) or use Telegram DM topics; each topic gets its own Claude Code session (`data/sessions/<chat_id>_<thread_id>.json`) while **General** stays free for quick questions and orchestration.
 - **Status-synced topic titles** — topic names automatically update with status prefixes (`🔄` working, `⏳` needs input, `✅` done). Closing or reopening a topic in Telegram syncs with `data/tasks.json`, and replying in a closed topic reopens it.
-- **Auto-task demotion** — turns running longer than `CLAUDE_TG_AUTO_TASK_SECONDS` (default `90s`) in General can automatically move into a background Task/Topic while a fresh General session stays responsive (`0` disables).
+- **Auto-task demotion** — turns running longer than `CLAUDE_TG_AUTO_TASK_SECONDS` (default `90s`) in General trigger a "move to the background?" prompt with inline buttons: the turn keeps running in the chat unless you say yes, then it moves into a Task/Topic while a fresh General session stays responsive (`CLAUDE_TG_AUTO_TASK_CONFIRM=0` demotes without asking, `CLAUDE_TG_AUTO_TASK_SECONDS=0` disables).
 - **Context forking** — `create_task(..., fork_from_main=True)` can fork the warm General session so a spun-off topic inherits recent conversation context.
 - **Headless fallback** — when Topics are disabled, tasks still run in the background with a pinned live status card (`bg_status.py`) and stop buttons.
 
@@ -211,7 +211,8 @@ sudo systemctl enable --now claude-tg
 | `CLAUDE_TG_UPDATE_INTERVAL` | `2.0` | Minimum interval between Telegram message edits while streaming (seconds) |
 | `CLAUDE_TG_SESSION_TIMEOUT` | `86400` | Start a new Claude session after this much inactivity (seconds) |
 | `CLAUDE_TG_IDLE_REAP_SECONDS` | `1800` | Stop an idle Claude subprocess after N seconds; next message resumes the session |
-| `CLAUDE_TG_AUTO_TASK_SECONDS` | `90` | Auto-demote long General turns to a background Task/Topic (`0` disables) |
+| `CLAUDE_TG_AUTO_TASK_SECONDS` | `90` | Offer to move long General turns to a background Task/Topic (`0` disables) |
+| `CLAUDE_TG_AUTO_TASK_CONFIRM` | `1` | Ask with buttons before demoting; `0` demotes automatically |
 | `CLAUDE_TG_TASK_EVENT_MAX_CHARS` | `24000` | Max task report characters sent to main chat; full reports saved in `data/task_reports/` |
 | `CLAUDE_TG_CLAUDE_UPDATE_INTERVAL` | `3600` | Hourly check interval for `claude-agent-sdk` updates (`0` disables) |
 | `CLAUDE_TG_CLAUDE_UPDATE_NOTIFY` | `1` | Notify chat on SDK updates, skipped versions, and rollbacks (`1`/`0`) |

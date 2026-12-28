@@ -152,6 +152,8 @@ class _ChatSession:
         # Auto-taskify (demotion of long-running General turns into background Tasks)
         self.demoted: bool = False
         self.pending_handoff: str = ""
+        # Open "move to the background?" prompt: {"token", "turn", "message_id"}
+        self.demote_prompt: dict | None = None
 
     def reset_deferred_done(self) -> None:
         self.deferred_task_done = False

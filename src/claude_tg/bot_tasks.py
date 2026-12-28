@@ -950,7 +950,7 @@ class TasksMixin:
         elapsed_label = format_elapsed(elapsed_seconds) if elapsed_seconds >= 1 else f"{elapsed_seconds:g}s"
         lines = [
             f'[AUTO-TASK HANDOFF] The previous General turn ran longer than {elapsed_label} '
-            f'and was automatically moved to the background as Task #{task.thread_id} "{label}" ({where}).',
+            f'and was moved to the background as Task #{task.thread_id} "{label}" ({where}).',
             "You are a fresh General session taking over the main chat immediately in real time.",
         ]
         clean_prompt = (orig_prompt or "").strip()

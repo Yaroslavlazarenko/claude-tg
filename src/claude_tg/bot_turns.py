@@ -3,8 +3,10 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
 from .bg_status import format_elapsed
@@ -37,6 +39,8 @@ class _Turn:
     last_event: float = field(default_factory=time.monotonic)
     finished: bool = False
     skip_auto_task: bool = False
+    demote_prompted: bool = False  # the user has been asked about moving to the background
+    demote_choice: str | None = None  # "background" | "stay", set by the buttons
 
     @property
     def reply(self) -> str:
@@ -124,6 +128,7 @@ class TurnsMixin:
                     await asyncio.gather(auto_task_helper, return_exceptions=True)
             if turn.subagents is not None:
                 await turn.subagents.finish_all()
+            await self._clear_demote_prompt(turn)
 
         active_chat = turn.chat
         active_stream = turn.stream
@@ -236,10 +241,16 @@ class TurnsMixin:
         return any("ask_user_with_buttons" in name for name in turn.open_tools.values())
 
     async def _watch_for_auto_task(self, turn: _Turn) -> None:
-        """Demote a long-running General turn into a background Task and spawn a fresh General copy."""
+        """Offer to move a long-running General turn into a background Task.
+
+        With `auto_task_confirm` (the default) the user decides with inline buttons:
+        the turn keeps running in the chat unless "to background" is pressed. Without
+        it the turn is demoted on its own, as before.
+        """
         threshold = float(getattr(getattr(self, "config", None), "auto_task_seconds", 0.0) or 0.0)
         if threshold <= 0 or turn.chat.is_task or turn.skip_auto_task:
             return
+        confirm = bool(getattr(getattr(self, "config", None), "auto_task_confirm", True))
         check_interval = min(1.0, max(0.02, threshold / 4.0))
         active_elapsed = 0.0
         last_tick = time.monotonic()
@@ -255,6 +266,14 @@ class TurnsMixin:
             active_elapsed += dt
             if active_elapsed < threshold:
                 continue
+            if confirm:
+                if turn.demote_choice == "stay":
+                    return  # the user wants this turn to stay in the chat
+                if turn.demote_choice is None:
+                    if not turn.demote_prompted:
+                        turn.demote_prompted = True
+                        await self._prompt_auto_task(turn, elapsed_seconds=active_elapsed)
+                    continue  # wait for the button press; the turn keeps running
             try:
                 demoted = await self._demote_turn_to_task(turn, elapsed_seconds=active_elapsed)
             except Exception:
@@ -263,6 +282,86 @@ class TurnsMixin:
             if demoted or turn.finished or turn.chat.is_task:
                 return
             await asyncio.sleep(min(5.0, check_interval * 5))
+
+    async def _prompt_auto_task(self, turn: _Turn, *, elapsed_seconds: float) -> None:
+        """Ask the user whether to move the running turn into the background."""
+        chat = turn.chat
+        token = uuid.uuid4().hex[:8]
+        chat.demote_prompt = {
+            "token": token,
+            "turn": turn,
+            "chat_id": chat.chat_id,
+            "message_id": None,
+        }
+        text = (
+            f"⏳ This is taking {format_elapsed(elapsed_seconds)}. "
+            "Move it to a background Task and keep the chat free?"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Yes, to background", callback_data=f"demote:{token}:yes"),
+                    InlineKeyboardButton("No, keep here", callback_data=f"demote:{token}:no"),
+                ]
+            ]
+        )
+        chat.record_event("ASK", "move to the background?")
+        try:
+            bot = turn.stream.bot
+            if chat.is_main:
+                message = await self._send_main_message(
+                    bot,
+                    chat.chat_id,
+                    text,
+                    thread_id=chat.thread_id,
+                    what="auto-task prompt",
+                    reply_markup=keyboard,
+                )
+            else:
+                kwargs = {"message_thread_id": chat.thread_id} if chat.thread_id else {}
+                message = await with_retry(
+                    lambda: bot.send_message(chat.chat_id, text, reply_markup=keyboard, **kwargs),
+                    what="auto-task prompt",
+                )
+            chat.demote_prompt["message_id"] = getattr(message, "message_id", None)
+        except Exception as e:
+            # No prompt: the turn simply stays in the chat, as if the user said no
+            logger.warning(
+                "Could not ask about moving the turn to the background (chat=%s): %s",
+                chat.chat_id,
+                e,
+            )
+
+    async def _clear_demote_prompt(self, turn: _Turn) -> None:
+        """Drop the open background prompt: the turn ended before or right after the answer."""
+        chat = turn.chat
+        prompt = getattr(chat, "demote_prompt", None)
+        if not prompt:
+            return
+        chat.demote_prompt = None
+        message_id = prompt.get("message_id")
+        prompt_chat_id = prompt.get("chat_id") or chat.chat_id
+        bot = getattr(turn.stream, "bot", None)
+        if bot is None or not message_id:
+            return
+        if turn.demote_choice == "background" and not chat.demoted:
+            try:  # pressed just as the turn ended: it stays in the chat
+                await bot.edit_message_text(
+                    chat_id=prompt_chat_id,
+                    message_id=message_id,
+                    text="✅ The turn finished in the chat — nothing left to move.",
+                )
+            except Exception as e:
+                logger.debug("Could not update the background prompt: %s", e)
+            return
+        if turn.demote_choice is not None:
+            return  # the button handler already tidied the message
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=prompt_chat_id, message_id=message_id, reply_markup=None
+            )
+        except Exception as e:
+            logger.debug("Could not clear the background prompt buttons: %s", e)
 
     async def _watch_for_hang(self, turn: _Turn) -> None:
         """Tell the user, once per hang, that the model does not answer."""
